@@ -8,7 +8,7 @@ mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
 mod check_permissions;
-mod click;
+pub(crate) mod click;
 mod clipboard;
 mod cursor_tools;
 pub(crate) mod desktop_pointer_guard;
@@ -689,6 +689,7 @@ pub(crate) fn key_scope(
             if let Some(lease) = activation {
                 scope.hold_activation(lease);
             }
+            crate::input::press_focus::await_field(pid, wid);
             Ok(Some(scope))
         }
         _ => Ok(None),
@@ -1578,7 +1579,10 @@ mod pixel_focus_refusal_tests {
 /// Longest a pixel focus-click waits for the focused element to cover its
 /// point before the keystrokes go out.
 const PX_FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
-const PX_FOCUS_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+/// Gaps between the reads of that wait: short at first, since focus normally
+/// moves within a few milliseconds.
+const PX_FOCUS_POLL_MIN: std::time::Duration = std::time::Duration::from_millis(1);
+const PX_FOCUS_POLL_MAX: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Wait up to [`PX_FOCUS_SETTLE`] for `target` (or a descendant of it) to
 /// acquire keyboard focus without issuing a coordinate hit-test; whether it did.
@@ -1589,14 +1593,16 @@ async fn await_element_focus(
     foreground: bool,
 ) -> bool {
     let deadline = std::time::Instant::now() + PX_FOCUS_SETTLE;
+    let mut poll = PX_FOCUS_POLL_MIN;
     loop {
-        tokio::time::sleep(PX_FOCUS_POLL).await;
         if element_holds_keyboard_focus(pid, window_id, target, false, foreground).await {
             return true;
         }
         if std::time::Instant::now() >= deadline {
             return false;
         }
+        tokio::time::sleep(poll).await;
+        poll = (poll * 2).min(PX_FOCUS_POLL_MAX);
     }
 }
 
@@ -1700,14 +1706,16 @@ fn element_focus_matches(evidence: ElementFocusEvidence) -> bool {
 /// whether it did.
 async fn await_pixel_focus(pid: i32, window_id: Option<u32>, x: f64, y: f64) -> bool {
     let deadline = std::time::Instant::now() + PX_FOCUS_SETTLE;
+    let mut poll = PX_FOCUS_POLL_MIN;
     loop {
-        tokio::time::sleep(PX_FOCUS_POLL).await;
         if pixel_focus_landed(pid, window_id, x, y).await {
             return true;
         }
         if std::time::Instant::now() >= deadline {
             return false;
         }
+        tokio::time::sleep(poll).await;
+        poll = (poll * 2).min(PX_FOCUS_POLL_MAX);
     }
 }
 

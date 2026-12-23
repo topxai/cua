@@ -33,7 +33,7 @@ use super::snapshot::RetainedElement;
 /// How long after the press the page may take to show its change. A press the
 /// page handled showed up in the tree within about 100 ms on Chrome.
 pub(crate) const SETTLE: Duration = Duration::from_millis(500);
-const POLL: Duration = Duration::from_millis(40);
+const POLL: Duration = Duration::from_millis(10);
 /// A window bigger than this reads as `Unknown`: no no-op claim on a window
 /// the probe did not read whole.
 const MAX_NODES: usize = 4_000;
@@ -86,11 +86,20 @@ impl PageProbe {
     /// out.
     pub(crate) fn settle(&self, pressed_at: Instant) -> PageChange {
         let window = self.window.as_ptr() as AXUIElementRef;
+        let read_took = std::cell::Cell::new(Duration::ZERO);
+        let remaining = || SETTLE.saturating_sub(pressed_at.elapsed());
         watch(
             self.before,
-            || unsafe { read_window(self.pid, window) },
-            || SETTLE.saturating_sub(pressed_at.elapsed()),
-            std::thread::sleep,
+            || {
+                let started = Instant::now();
+                let read = unsafe { read_window(self.pid, window) };
+                read_took.set(started.elapsed());
+                read
+            },
+            remaining,
+            // Rest as long as a read took, so a large page spends at most
+            // half its time answering.
+            |poll| std::thread::sleep(poll.max(read_took.get()).min(remaining())),
         )
     }
 }

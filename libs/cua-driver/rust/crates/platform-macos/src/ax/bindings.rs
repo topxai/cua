@@ -79,6 +79,12 @@ extern "C" {
         element: AXUIElementRef,
         names: *mut CFArrayRef,
     ) -> AXError;
+    pub fn AXUIElementCopyParameterizedAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        parameter: CFTypeRef,
+        value: *mut CFTypeRef,
+    ) -> AXError;
     pub fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFArrayRef) -> AXError;
     pub fn AXUIElementCopyElementAtPosition(
         application: AXUIElementRef,
@@ -778,6 +784,32 @@ pub unsafe fn copy_children_checked(
         });
     }
     retained_elements(value)
+}
+
+/// The elements a parameterized attribute answers with; none when the element
+/// does not support it.
+///
+/// # Safety
+///
+/// `element` and `parameter` must be valid, and the caller must release every
+/// returned element.
+pub unsafe fn copy_parameterized_elements(
+    element: AXUIElementRef,
+    attr_name: &str,
+    parameter: CFTypeRef,
+) -> Vec<AXUIElementRef> {
+    let attr = CFStr::new(attr_name);
+    let mut value: CFTypeRef = std::ptr::null();
+    let err = AXUIElementCopyParameterizedAttributeValue(
+        element,
+        attr.as_concrete_TypeRef(),
+        parameter,
+        &mut value,
+    );
+    if err != kAXErrorSuccess || value.is_null() {
+        return vec![];
+    }
+    retained_elements(value).unwrap_or_default()
 }
 
 /// Get at most the first `max` children of an AX element. Only those are

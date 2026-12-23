@@ -3,11 +3,17 @@
 
 //! Whether an action's result waits for its post-action window-change report.
 //!
-//! A macOS action can briefly await a window or frontmost-app change.
-//! The optional per-call [`POST_ACTION_WAIT_ARG`] lets a caller skip this
-//! report. A `"none"` result identifies the omitted observation. The
-//! platform's suppression lease still lasts up to the host deadline.
-//! A later action by the same caller can report a matching desktop event.
+//! A macOS action returns once its input is delivered. The windows that were
+//! on screen before it are kept, and the same caller's next action or
+//! `get_window_state` for that process names the ones that appeared since. A
+//! read, or an action on the same process, that follows the input at once
+//! waits for the app to react first. The platform's suppression lease still
+//! lasts up to the host deadline.
+//!
+//! The optional per-call [`POST_ACTION_WAIT_ARG`] changes this: `"window"`
+//! awaits a window or frontmost-app change and reports it in the same result;
+//! `"none"` also skips watching whether a web page or menu reacted. Every
+//! result that did not wait says so.
 //!
 //! The dispatch boundary reads the argument and runs the tool inside [`scope`];
 //! adapters read [`current`]. Only macOS implements the skip: the Linux X11
@@ -24,8 +30,8 @@ use serde_json::{json, Value};
 /// The per-call argument name.
 pub const POST_ACTION_WAIT_ARG: &str = "post_action_wait";
 
-/// Tools whose result waits for the post-action window-change report, and
-/// therefore accept [`POST_ACTION_WAIT_ARG`].
+/// Tools that can wait for the post-action window-change report, and therefore
+/// accept [`POST_ACTION_WAIT_ARG`].
 pub const POST_ACTION_WAIT_TOOLS: &[&str] = &[
     "click",
     "double_click",
@@ -38,16 +44,20 @@ pub const POST_ACTION_WAIT_TOOLS: &[&str] = &[
     "set_value",
 ];
 
-/// Whether this platform's adapter implements `"none"`.
+/// Whether this platform's adapter can return without the report.
 pub const SKIP_SUPPORTED: bool = cfg!(target_os = "macos");
 
 /// The caller's choice for the action being dispatched.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PostActionWait {
-    /// Wait for the window-change report as usual.
+    /// Wait for the window-change report. Also what every tool and platform
+    /// without the argument does.
     #[default]
-    Default,
-    /// Return without waiting; the result says nothing was observed.
+    Report,
+    /// Return without waiting for a window; the caller's next call reports it.
+    /// The default of the tools in [`POST_ACTION_WAIT_TOOLS`].
+    Later,
+    /// As [`Self::Later`], and do not watch the page or menu either.
     None,
 }
 
@@ -58,7 +68,7 @@ pub async fn scope<F: Future>(wait: PostActionWait, future: F) -> F::Output {
     context.scope(future).await
 }
 
-/// The choice for the action being dispatched; [`PostActionWait::Default`]
+/// The choice for the action being dispatched; [`PostActionWait::Report`]
 /// outside a [`scope`].
 pub fn current() -> PostActionWait {
     Dispatch::current().wait
@@ -75,10 +85,11 @@ pub fn accepts(tool: &str) -> bool {
 pub fn schema() -> Value {
     json!({
         "type": "string",
-        "enum": ["default", "none"],
-        "description": "\"none\" skips waiting for a new window, menu, dialog or foreground \
-                        change. A later window change may be reported on the same caller's next \
-                        action for that process."
+        "enum": ["default", "window", "none"],
+        "description": "By default the result does not wait for a window the action opens: the \
+                        same caller's next action or get_window_state for that process names it. \
+                        \"window\" waits up to 0.1 s and reports it in this result. \"none\" also \
+                        skips watching whether a web page or menu reacts."
     })
 }
 
@@ -86,11 +97,14 @@ pub fn schema() -> Value {
 /// message and structured content of the `invalid_arguments` refusal.
 pub fn from_args(tool: &str, args: &Value) -> Result<PostActionWait, (String, Value)> {
     match args.get(POST_ACTION_WAIT_ARG) {
-        None => Ok(PostActionWait::Default),
-        Some(Value::String(s)) if s == "default" => Ok(PostActionWait::Default),
+        None => Ok(PostActionWait::Later),
+        Some(Value::String(s)) if s == "default" => Ok(PostActionWait::Later),
+        Some(Value::String(s)) if s == "window" => Ok(PostActionWait::Report),
         Some(Value::String(s)) if s == "none" => Ok(PostActionWait::None),
         Some(other) => {
-            let detail = format!("post_action_wait must be \"default\" or \"none\", got {other}");
+            let detail = format!(
+                "post_action_wait must be \"default\", \"window\" or \"none\", got {other}"
+            );
             Err((
                 format!("{tool}: {detail}"),
                 json!({ "code": "invalid_arguments", "tool": tool, "detail": detail }),
@@ -104,18 +118,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn omitted_and_default_keep_the_wait() {
-        for args in [json!({}), json!({"post_action_wait": "default"})] {
-            assert_eq!(from_args("click", &args).unwrap(), PostActionWait::Default);
+    fn only_window_waits_for_the_report() {
+        for (args, expected) in [
+            (json!({}), PostActionWait::Later),
+            (
+                json!({"post_action_wait": "default"}),
+                PostActionWait::Later,
+            ),
+            (
+                json!({"post_action_wait": "window"}),
+                PostActionWait::Report,
+            ),
+            (json!({"post_action_wait": "none"}), PostActionWait::None),
+        ] {
+            assert_eq!(from_args("click", &args).unwrap(), expected, "{args}");
         }
-    }
-
-    #[test]
-    fn none_skips_the_wait() {
-        assert_eq!(
-            from_args("click", &json!({"post_action_wait": "none"})).unwrap(),
-            PostActionWait::None
-        );
     }
 
     #[test]
@@ -129,11 +146,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_choice_is_scoped_to_the_call() {
-        assert_eq!(current(), PostActionWait::Default);
+        assert_eq!(current(), PostActionWait::Report);
         scope(PostActionWait::None, async {
             assert_eq!(current(), PostActionWait::None);
         })
         .await;
-        assert_eq!(current(), PostActionWait::Default);
+        assert_eq!(current(), PostActionWait::Report);
     }
 }

@@ -203,7 +203,7 @@ fn nearest_selectable_container_center(element_ptr: usize) -> Option<(f64, f64)>
 
 /// Roles whose click means "put the caret here" rather than "activate". AppKit
 /// advertises no `AXPress` on any of them.
-fn is_text_entry_role(role: &str) -> bool {
+pub(crate) fn is_text_entry_role(role: &str) -> bool {
     matches!(
         role,
         "AXTextField"
@@ -605,6 +605,10 @@ fn background_pixel_restore_pid(
     }
 }
 
+/// Longest wait for an activation caused by the focus record to show, before
+/// the frontmost app is read back.
+const RESTORE_SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Hand the user's frontmost app and key window back after a raw background
 /// pixel action that ran the focus-without-raise prologue (click, drag).
 ///
@@ -622,12 +626,19 @@ pub(super) async fn restore_user_focus_after_background_pixel(
     prior_front: Option<i32>,
     prior_key_wid: Option<u32>,
     window_id: Option<u32>,
-    focus_without_raise: bool,
+    activation: Option<crate::input::mouse::BackgroundActivation>,
 ) {
     if prior_front == Some(pid) {
         return;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // A target that confirmed its activation has made whatever change the
+    // focus record causes, so the frontmost app can be read right away. One
+    // that activates itself later, because of the input, is handled by the
+    // key-focus guard the caller holds, which keeps watching after the call.
+    if !activation.is_some_and(|a| a.confirmed) {
+        tokio::time::sleep(RESTORE_SETTLE).await;
+    }
+    let focus_without_raise = activation.is_some_and(|a| a.posted);
     let reactivated = if let Some(previous_pid) = background_pixel_restore_pid(
         PixelActivationPolicy::AllowTargetWithoutRaise,
         prior_front,
@@ -1477,8 +1488,10 @@ impl ClickTool {
                             .map(|outcome| (outcome, false))
                         }
                         .map(|(outcome, fronted)| {
+                            let acted_at =
+                                press_acted_at(outcome.pressed_at, std::time::Instant::now());
                             let suspicion = outcome.noop_suspicion();
-                            (outcome, suspicion, fronted)
+                            (outcome, suspicion, fronted, acted_at)
                         })
                     })
                     .await
@@ -1487,7 +1500,11 @@ impl ClickTool {
             .await;
 
             // Drop the wildcard lease + detect window/foreground side-effects.
-            let acted_at = std::time::Instant::now();
+            let returned_at = std::time::Instant::now();
+            let snapshot = match &result {
+                Ok(Ok((_, _, _, acted_at))) => snapshot.acted_at(*acted_at),
+                _ => snapshot,
+            };
             let changes = super::finish_window_observation(snapshot).await;
 
             match result {
@@ -1501,6 +1518,7 @@ impl ClickTool {
                     },
                     suspicion,
                     fronted,
+                    _,
                 ))) => {
                     // For text inputs in web content, wait for the page to move
                     // DOM focus onto the field. The wait ends as soon as AX
@@ -1512,7 +1530,7 @@ impl ClickTool {
                         if !total.is_zero() {
                             wait_for_web_focus(
                                 settle_guard,
-                                total.saturating_sub(acted_at.elapsed()),
+                                total.saturating_sub(returned_at.elapsed()),
                             )
                             .await;
                         }
@@ -1826,6 +1844,7 @@ impl ClickTool {
                         hit_test_prior_front = prior_front;
                         let snapshot = WindowChangeDetector::snapshot(prior_front);
                         let watch_page = watches_page_after_press();
+                        let sent_at = std::time::Instant::now();
                         let dispatched = focus_guard::with_focus_suppressed(
                             Some(pid),
                             prior_front,
@@ -1838,6 +1857,13 @@ impl ClickTool {
                             },
                         )
                         .await;
+                        // A keyboard tool focuses a point, then sends its keys
+                        // and watches for windows itself.
+                        let snapshot = if focus_only {
+                            snapshot.read_once()
+                        } else {
+                            snapshot.acted_at(press_acted_at(sent_at, std::time::Instant::now()))
+                        };
                         let changes = super::finish_window_observation(snapshot).await;
                         match dispatched {
                             Ok(outcome) => {
@@ -1974,8 +2000,7 @@ impl ClickTool {
             // is required by Chromium gates and remote-HID proxies such as
             // iPhone Mirroring. Re-pin after the focus record because changing
             // AppKit active state can disturb overlay ordering.
-            let focus_without_raise = if activation_policy
-                == PixelActivationPolicy::AllowTargetWithoutRaise
+            let activation = if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise
             {
                 let wid = window_id.expect("activation policy requires window_id");
                 match spawn_blocking(move || {
@@ -1983,15 +2008,17 @@ impl ClickTool {
                 })
                 .await
                 {
-                    Ok(activated) => {
-                        if !activated && crate::input::skylight::windowserver_connection_invalid() {
+                    Ok(activation) => {
+                        if !activation.posted
+                            && crate::input::skylight::windowserver_connection_invalid()
+                        {
                             return super::windowserver_connection_refusal(pid, Some(wid));
                         }
                         crate::cursor::overlay::send_command(
                             cursor_key.clone(),
                             cursor_overlay::OverlayCommand::PinAbove(wid as u64),
                         );
-                        activated
+                        Some(activation)
                     }
                     Err(error) => {
                         return ToolResult::error(format!(
@@ -2000,7 +2027,7 @@ impl ClickTool {
                     }
                 }
             } else {
-                false
+                None
             };
 
             // Pulse only after the activation settle so it visually coincides
@@ -2141,6 +2168,7 @@ impl ClickTool {
                 },
             )
             .await;
+            let snapshot = snapshot.acted_at(std::time::Instant::now());
 
             if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
                 restore_user_focus_after_background_pixel(
@@ -2149,7 +2177,7 @@ impl ClickTool {
                     prior_front,
                     prior_key_wid,
                     window_id,
-                    focus_without_raise,
+                    activation,
                 )
                 .await;
             }
@@ -2172,6 +2200,9 @@ impl ClickTool {
             };
             match result {
                 Ok(Ok(())) => {
+                    if let Some(wid) = window_id.filter(|_| !fg && button_str == "left") {
+                        crate::input::press_focus::note(pid, wid, (screen_x, screen_y));
+                    }
                     let target = if route == PixelClickRoute::ForegroundHid {
                         format!("at screen-point ({screen_x:.0},{screen_y:.0}) for pid {pid}")
                     } else {
@@ -2181,7 +2212,7 @@ impl ClickTool {
                         "path": super::pixel_route::path_label(route),
                         "verified": false,
                         "effect": "unverifiable",
-                        "focus_without_raise": focus_without_raise
+                        "focus_without_raise": activation.is_some_and(|a| a.posted)
                     });
                     changes.add_window_identity(&mut structured);
                     ToolResult::text(format!(
@@ -2444,6 +2475,21 @@ struct AxClickOutcome {
     pressed_at: std::time::Instant,
 }
 
+/// Longest press that is only AppKit's button highlight. The control's action
+/// runs as the press starts; the call then blocks for about 100 ms while the
+/// highlight shows. A longer press ran a slow handler.
+const PRESS_HIGHLIGHT: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// When the action behind a press that has just returned happened, for the
+/// window-change report.
+fn press_acted_at(pressed_at: std::time::Instant, now: std::time::Instant) -> std::time::Instant {
+    if now.saturating_duration_since(pressed_at) <= PRESS_HIGHLIGHT {
+        pressed_at
+    } else {
+        now
+    }
+}
+
 impl AxClickOutcome {
     fn verified(summary: String, selection_via_pixel: bool) -> Self {
         Self {
@@ -2491,16 +2537,28 @@ fn press_needs_key_window(action: &str, front_pid: Option<i32>, pid: i32, native
     action == "AXPress" && native && front_pid != Some(pid)
 }
 
+/// Longest wait for a background app to act on the focus record before the
+/// press.
+const PRESS_KEY_WINDOW_SETTLE: std::time::Duration = std::time::Duration::from_millis(80);
+
 /// Make the target window AppKit-key without raising it, activating the app
 /// or taking key status from the user's window (the focus record only, as the
-/// background pixel click does), then let AppKit settle.
+/// background pixel click does), then wait until the app says it is active.
 fn prime_key_window_for_background_press(pid: i32, window_id: u32, action: &str) {
     let native = !super::type_text::is_browser_pid(pid)
         && !crate::browser::electron_js::ElectronJs::is_electron(pid);
     if press_needs_key_window(action, apps::frontmost_pid(), pid, native)
         && crate::input::skylight::activate_without_raise_with(pid, window_id, false)
     {
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        crate::input::mouse::confirm_active(pid, true, PRESS_KEY_WINDOW_SETTLE);
+    }
+}
+
+/// Prepare a background click that an element action routes as mouse events:
+/// WebKit drops such a click while its app is inactive.
+pub(super) fn activate_for_routed_click(pid: i32, window_id: u32) {
+    if apps::frontmost_pid() != Some(pid) {
+        crate::input::mouse::prepare_background_pixel_click(pid, window_id);
     }
 }
 
@@ -2922,6 +2980,9 @@ fn perform_ax_click(
                 }
                 same
             };
+            if !foreground {
+                activate_for_routed_click(pid, window_id);
+            }
             let pressed_at = std::time::Instant::now();
             let clicked = crate::input::mouse::click_at_xy_with_window_local_if(
                 pid,
@@ -3439,6 +3500,16 @@ fn validate_click_action(action: &str, element_actions: Option<&[String]>) -> an
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_highlight_long_press_counts_from_its_start() {
+        use std::time::{Duration, Instant};
+        let pressed = Instant::now();
+        let highlight = pressed + Duration::from_millis(104);
+        assert_eq!(press_acted_at(pressed, highlight), pressed);
+        let slow = pressed + Duration::from_millis(400);
+        assert_eq!(press_acted_at(pressed, slow), slow);
+    }
 
     #[test]
     fn middle_click_result_reports_dispatch_without_verifying_focus_or_effect() {

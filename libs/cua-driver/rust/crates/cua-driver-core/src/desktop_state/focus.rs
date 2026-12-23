@@ -7,9 +7,10 @@
 
 use super::{desktop, DesktopState, Event, Window};
 use crate::tool::DesktopLease;
+use crate::window_observation::SeenWindows;
 use anyhow::{bail, ensure, Result};
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const MAX_BORROW_DURATION: Duration = Duration::from_secs(2);
@@ -280,6 +281,8 @@ pub struct Dispatch {
     pub(crate) observer: bool,
     pub(crate) step_result: Option<Arc<OnceLock<cua_driver_contract::ActionResult>>>,
     pub(crate) previous_open: Option<Window>,
+    pub(crate) seen: Option<Arc<SeenWindows>>,
+    pub(crate) leaves: Option<Arc<Mutex<Option<SeenWindows>>>>,
     pub(crate) wait: crate::post_action_wait::PostActionWait,
 }
 
@@ -302,6 +305,19 @@ impl Dispatch {
     /// list, separately from evidence for the current action.
     pub fn previous_open(&self) -> Option<Window> {
         self.previous_open
+    }
+
+    /// What was on screen before the same caller's last action on this
+    /// process. A window missing from it appeared since.
+    pub fn seen_windows(&self) -> Option<Arc<SeenWindows>> {
+        self.seen.clone()
+    }
+
+    /// Keep what is known to this caller by now for its next call.
+    pub fn leave_seen_windows(&self, seen: SeenWindows) {
+        if let Some(slot) = &self.leaves {
+            *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(seen);
+        }
     }
 
     pub fn target(&self) -> Window {

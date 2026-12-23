@@ -73,10 +73,16 @@ pub fn current() -> StepPacing {
 /// Apply the operator switch to a step's pacing. Pure, so tests do not touch
 /// the process environment.
 pub(crate) fn resolve(pacing: StepPacing, env: Option<&str>) -> StepPacing {
-    match env {
-        Some(value) if value.trim().eq_ignore_ascii_case("full") => StepPacing::Single,
-        _ => pacing,
+    if is_full(env) {
+        StepPacing::Single
+    } else {
+        pacing
     }
+}
+
+/// Whether the operator asked for the full report window on every step.
+pub(crate) fn is_full(env: Option<&str>) -> bool {
+    env.is_some_and(|value| value.trim().eq_ignore_ascii_case("full"))
 }
 
 /// Cursor motion never stalls an interaction: both direct and batched actions

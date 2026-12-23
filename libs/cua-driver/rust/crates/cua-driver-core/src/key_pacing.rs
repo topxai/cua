@@ -41,6 +41,16 @@ pub fn key_gap_from_raw(raw: Option<&str>, default_gap: Duration) -> Duration {
 
 /// Resolve the key gap from the daemon environment, falling back to the
 /// adapter's default when unset or unparsable.
+/// The gap a host set through [`KEY_GAP_ENV`], if it set a valid one.
+pub fn host_key_gap() -> Option<Duration> {
+    host_key_gap_from_raw(std::env::var(KEY_GAP_ENV).ok().as_deref())
+}
+
+fn host_key_gap_from_raw(raw: Option<&str>) -> Option<Duration> {
+    raw.and_then(|r| r.trim().parse::<u64>().ok())
+        .map(|ms| Duration::from_millis(ms).clamp(MIN_KEY_GAP, MAX_KEY_GAP))
+}
+
 pub fn key_gap_from_env(default_gap: Duration) -> Duration {
     key_gap_from_raw(std::env::var(KEY_GAP_ENV).ok().as_deref(), default_gap)
 }
@@ -50,6 +60,17 @@ mod tests {
     use super::*;
 
     const DEFAULT: Duration = Duration::from_millis(8);
+
+    #[test]
+    fn a_host_gap_is_only_a_valid_one() {
+        assert_eq!(host_key_gap_from_raw(None), None);
+        assert_eq!(host_key_gap_from_raw(Some("abc")), None);
+        assert_eq!(host_key_gap_from_raw(Some("0")), Some(MIN_KEY_GAP));
+        assert_eq!(
+            host_key_gap_from_raw(Some("12")),
+            Some(Duration::from_millis(12))
+        );
+    }
 
     #[test]
     fn unset_keeps_adapter_default() {

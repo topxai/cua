@@ -312,11 +312,13 @@ Python exposes the same objects:
   `health_report` with `{"include":["bundle_identity"]}` to confirm the parent
   app's bundle ID.
 
-- **Bound the post-action window wait.** After each input action the driver
-  watches the window list to report a menu, dialog, or new window the action
-  opened. Without an override, the full watch lasts up to 1000 ms on macOS
-  (with a 300 ms synchronous report window on direct calls) and 800 ms for
-  Linux X11 foreground delivery. Set `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`
+- **Bound the post-action window wait.** On macOS an input action returns once
+  its input is delivered. The same caller's next action or `get_window_state`
+  for that process names the windows that appeared since. An action on the
+  same process within 95 ms of the input, or a read within 150 ms, waits for
+  the rest of that time first. Pass `post_action_wait: "window"` to wait up to 95 ms and get a
+  new window in the same result. The focus-restore lease lasts up to 1000 ms without an
+  override. Linux X11 foreground delivery watches for up to 800 ms. Set `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`
   (0 to 10000; `0` skips it) and `CUA_DRIVER_WINDOW_CHANGE_POLL_MS` (5 to 1000;
   default 25 on macOS, 50 on Linux X11) in the daemon's launch environment to
   bound it; `EmbeddedCuaDriverHost` admits both in its `environment` option. On
@@ -329,17 +331,19 @@ Python exposes the same objects:
   window-change reporting shares one policy across direct calls, batches,
   scripts, and live sessions:
   - **Direct call or final `run_steps` step:** up to 800 ms on Linux X11
-    foreground, 300 ms on macOS.
-  - **Intermediate `run_steps` or `run_script` step:** up to 100 ms on both
-    Linux X11 and macOS; the remaining watch runs detached and a recent late
-    change is noted on the next successful desktop action for the same caller
-    and process (informational only; it never upgrades delivery evidence).
+    foreground; immediate on macOS, or up to 95 ms with
+    `post_action_wait: "window"`.
+  - **Intermediate `run_steps` or `run_script` step:** up to 100 ms on Linux
+    X11; immediate on macOS, or up to 65 ms with `post_action_wait: "window"`.
+    A late change is noted on the next successful desktop action for the same
+    caller and process (informational only; it never upgrades delivery
+    evidence).
   - **Active live observer (`apps` + `computer` / `--pid`):** up to 100 ms on
     Linux X11 foreground, or immediate (`0` ms) on macOS tools that support
     `post_action_wait` (otherwise up to 100 ms).
   Set `CUA_DRIVER_BATCH_PACING=full` in the daemon's launch environment to
-  restore the direct report budget for every step across batches, scripts, and
-  live sessions; `EmbeddedCuaDriverHost` admits it.
+  wait for the direct report on every step across direct calls, batches,
+  scripts, and live sessions; `EmbeddedCuaDriverHost` admits it.
 
 - **Shorten macOS keystroke pacing.** The macOS adapter waits 8 ms between
   synthesized key events. Set `CUA_DRIVER_KEY_GAP_MS` (2 to 100) in the same

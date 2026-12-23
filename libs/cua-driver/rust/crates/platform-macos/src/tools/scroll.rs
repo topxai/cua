@@ -118,6 +118,37 @@ fn send_background_scroll_keystrokes(
     )
 }
 
+/// Longest wait for `AXScrollToVisible` to bring an element into view.
+const REVEAL_SETTLE: std::time::Duration = std::time::Duration::from_millis(40);
+
+fn rect_is_inside(rect: [f64; 4], window: [f64; 4]) -> bool {
+    rect[0] >= window[0]
+        && rect[1] >= window[1]
+        && rect[0] + rect[2] <= window[0] + window[2]
+        && rect[1] + rect[3] <= window[1] + window[3]
+}
+
+/// Whether `element` is in view and will stay where it is: all of it lies in
+/// the window, so the reveal has nothing left to move, and the point a wheel
+/// for it would go to shows it (or something inside it).
+fn element_is_at_wheel_point(pid: i32, element: AXUIElementRef, window: Option<[f64; 4]>) -> bool {
+    unsafe {
+        let Some(rect) = crate::ax::bindings::element_screen_rect(element) else {
+            return false;
+        };
+        if !window.is_some_and(|window| rect_is_inside(rect, window)) {
+            return false;
+        }
+        let (x, y) = element_wheel_point(rect, window);
+        let Some(hit) = crate::ax::bindings::element_at_screen_position(pid, x, y) else {
+            return false;
+        };
+        let shown = crate::fast_path_guard::is_self_or_ancestor(hit, element);
+        CFRelease(hit as CFTypeRef);
+        shown
+    }
+}
+
 /// Resolved pixel-wheel target in screen space, plus optional window-local
 /// stamp + window id for backgrounded delivery.
 struct WheelTarget {
@@ -505,12 +536,16 @@ impl Tool for ScrollTool {
                         "AXScrollToVisible",
                     );
                 }
-                std::thread::sleep(std::time::Duration::from_millis(40));
+                let bounds = wid.and_then(crate::windows::window_bounds_by_id);
+                let window = bounds.as_ref().map(|b| [b.x, b.y, b.width, b.height]);
+                // The reveal has settled once a hit test at the wheel point
+                // finds the element there.
+                cua_driver_core::input_pacing::confirm_within(REVEAL_SETTLE, || {
+                    element_is_at_wheel_point(pid, element_ptr as AXUIElementRef, window)
+                });
                 let rect = unsafe {
                     crate::ax::bindings::element_screen_rect(element_ptr as AXUIElementRef)
                 };
-                let bounds = wid.and_then(crate::windows::window_bounds_by_id);
-                let window = bounds.as_ref().map(|b| [b.x, b.y, b.width, b.height]);
                 Ok(rect.map(|rect| {
                     let (cx, cy) = element_wheel_point(rect, window);
                     let win_local = bounds.as_ref().map(|b| (cx - b.x, cy - b.y));
@@ -661,6 +696,37 @@ impl Tool for ScrollTool {
             // The cursor glide takes time; if the owner moved the browser out of
             // the front meanwhile, the wheel would now be dropped.
             if use_ax_scroll || (chromium_browser && !wheel_reaches_window(pid, target.wid)) {
+                if chromium_browser {
+                    let wheel = BackgroundWheel {
+                        delta_y,
+                        delta_x,
+                        ticks: amount,
+                    };
+                    if let Some(result) = background_browser_wheel(
+                        pid,
+                        &target,
+                        wheel,
+                        pre_focus_ptr,
+                        &mut _mutation_lease,
+                    )
+                    .await
+                    {
+                        return match result {
+                            Ok(changes) => ToolResult::text(format!(
+                                "✅ Sent {direction} scroll by {by} × {amount} via pixel wheel at \
+                                 ({:.0}, {:.0}) (background CGEvent; not driver-verified — confirm \
+                                 via screenshot).{}",
+                                target.screen_x,
+                                target.screen_y,
+                                changes.result_suffix()
+                            ))
+                            .with_structured(serde_json::json!({
+                                "path": "cgevent", "verified": false, "effect": "unverifiable"
+                            })),
+                            Err(refusal) => refusal,
+                        };
+                    }
+                }
                 return background_reveal_scroll(
                     pid,
                     window_id,
@@ -721,6 +787,7 @@ impl Tool for ScrollTool {
             )
             .await;
 
+            let snapshot = snapshot.acted_at(std::time::Instant::now());
             let changes = super::finish_window_observation(snapshot).await;
             let mode_label = if fg {
                 " (delivery_mode:foreground)"
@@ -903,6 +970,90 @@ fn wheel_reaches_window(pid: i32, window_id: Option<u32>) -> bool {
     )
 }
 
+struct BackgroundWheel {
+    delta_y: i32,
+    delta_x: i32,
+    ticks: usize,
+}
+
+/// Send wheel events to a Chromium browser window that is not in front.
+///
+/// Chromium takes them once the window is key inside the browser, which the
+/// background pixel click's prologue arranges without raising the window or
+/// moving the user's focus. `None` when the browser does not confirm that, so
+/// nothing was sent and the accessibility route can run instead.
+async fn background_browser_wheel(
+    pid: i32,
+    target: &WheelTarget,
+    wheel: BackgroundWheel,
+    pre_focus_ptr: Option<usize>,
+    lease: &mut Option<super::BackgroundMutationLease>,
+) -> Option<Result<crate::window_change_detector::Changes, ToolResult>> {
+    let (wid, local) = (target.wid?, target.win_local?);
+    let screen = (target.screen_x, target.screen_y);
+    let action = cua_driver_core::background_input::BackgroundAction::WindowPointer;
+    let gate = match lease.as_ref() {
+        Some(lease) => lease.gate_again(wid, pre_focus_ptr, action).await,
+        None => super::gate_background_window_action(pid, wid, pre_focus_ptr, action)
+            .await
+            .map(|granted| *lease = Some(granted)),
+    };
+    if gate.is_err() {
+        return None;
+    }
+    let undo = crate::focus_arbiter::UndoWatch::arm();
+    let prior_front = apps::frontmost_pid();
+    let snapshot = WindowChangeDetector::snapshot_allowing_activation(prior_front, pid);
+    let prepared = spawn_blocking(move || {
+        let key_focus = crate::key_focus_guard::protect(pid);
+        let prior_key = prior_front
+            .filter(|&prior| prior != pid)
+            .and_then(crate::input::skylight::key_window_of_pid);
+        let activation = crate::input::mouse::prepare_background_pixel_click(pid, wid);
+        (key_focus, prior_key, activation)
+    })
+    .await;
+    let Ok((_key_focus, prior_key, activation)) = prepared else {
+        return None;
+    };
+    let sent = if activation.confirmed {
+        spawn_blocking(move || {
+            crate::input::mouse::scroll_wheel_at_xy_primed(
+                pid,
+                screen,
+                local,
+                wid,
+                wheel.delta_y,
+                wheel.delta_x,
+                wheel.ticks,
+            )
+        })
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|sent| sent)
+        .map(|()| true)
+    } else {
+        Ok(false)
+    };
+    let snapshot = snapshot.acted_at(std::time::Instant::now());
+    super::click::restore_user_focus_after_background_pixel(
+        undo,
+        pid,
+        prior_front,
+        prior_key,
+        Some(wid),
+        Some(activation),
+    )
+    .await;
+    match sent {
+        Ok(true) => Some(Ok(super::finish_window_observation(snapshot).await)),
+        Ok(false) => None,
+        Err(error) => Some(Err(ToolResult::error(format!(
+            "Wheel scroll failed: {error}"
+        )))),
+    }
+}
+
 async fn fallback_chromium_left_front(
     pid: i32,
     window_id: Option<u32>,
@@ -1061,8 +1212,11 @@ unsafe fn scroll_native_text_area(
             if perform_action(target, "AXPress") != kAXErrorSuccess {
                 break;
             }
+            // The app has scrolled when the press returns.
             delivered = true;
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            if cua_driver_core::input_pacing::fixed_waits() {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
         }
     }
     for button in buttons {
@@ -1094,6 +1248,16 @@ unsafe fn collect_ax_buttons(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A half-visible element still moves when the reveal runs, so it does not
+    /// confirm that the reveal is done.
+    #[test]
+    fn only_an_element_wholly_in_the_window_counts_as_revealed() {
+        let window = [100.0, 100.0, 400.0, 300.0];
+        assert!(super::rect_is_inside([120.0, 150.0, 80.0, 40.0], window));
+        assert!(!super::rect_is_inside([120.0, 380.0, 80.0, 40.0], window));
+        assert!(!super::rect_is_inside([90.0, 150.0, 80.0, 40.0], window));
+    }
 
     #[test]
     fn keyboard_fallback_matches_the_window_scoped_keyboard_route() {

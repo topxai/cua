@@ -106,14 +106,96 @@ pub fn validate_capture_frame(
     }
 }
 
+/// Everything a window's measured capture scale depends on: its size and the
+/// display it is on, with that display's own pixel density.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ScaleKey {
+    width: f64,
+    height: f64,
+    display: u32,
+    display_pixels: (u64, u64),
+}
+
+impl ScaleKey {
+    /// `None` when the window's centre is on no display: such a window is
+    /// measured every time.
+    fn read(bounds: &WindowBounds) -> Option<Self> {
+        use core_graphics::display::{CGDisplay, CGPoint};
+        let centre = CGPoint::new(
+            bounds.x + bounds.width / 2.0,
+            bounds.y + bounds.height / 2.0,
+        );
+        let display = CGDisplay::active_displays()
+            .ok()?
+            .into_iter()
+            .find(|&id| CGDisplay::new(id).bounds().contains(&centre))?;
+        let mode = CGDisplay::new(display).display_mode()?;
+        Some(Self {
+            width: bounds.width,
+            height: bounds.height,
+            display,
+            display_pixels: (mode.width(), mode.pixel_width()),
+        })
+    }
+}
+
+/// The scale last measured from a capture of each window.
+#[derive(Default)]
+struct MeasuredScales(std::collections::HashMap<u32, (ScaleKey, f64)>);
+
+impl MeasuredScales {
+    /// Windows come and go; start over rather than keep closed ones forever.
+    const LIMIT: usize = 256;
+
+    fn get(&self, window_id: u32, key: ScaleKey) -> Option<f64> {
+        self.0
+            .get(&window_id)
+            .filter(|(measured, _)| *measured == key)
+            .map(|(_, scale)| *scale)
+    }
+
+    fn insert(&mut self, window_id: u32, key: ScaleKey, scale: f64) {
+        if self.0.len() >= Self::LIMIT && !self.0.contains_key(&window_id) {
+            self.0.clear();
+        }
+        self.0.insert(window_id, (key, scale));
+    }
+}
+
+fn measured_scales() -> std::sync::MutexGuard<'static, MeasuredScales> {
+    static SCALES: std::sync::OnceLock<std::sync::Mutex<MeasuredScales>> =
+        std::sync::OnceLock::new();
+    SCALES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Remember the scale a validated capture of `window_id` showed, so the next
+/// pixel action on the unchanged window needs no capture of its own.
+pub(super) fn remember_scale(window_id: u32, bounds: &WindowBounds, scale: f64) {
+    if let Some(key) = ScaleKey::read(bounds) {
+        measured_scales().insert(window_id, key, scale);
+    }
+}
+
 /// Resolve `window_id`'s screen origin and capture scale. Blocking: enumerates
-/// CGWindowList and takes one window capture to measure the scale.
+/// CGWindowList, and takes one window capture to measure the scale unless an
+/// earlier capture of the same window already did, at this size and on this
+/// display.
 pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameError> {
     let bounds = crate::windows::window_bounds_by_id(window_id)
         .filter(|b| b.width > 0.0 && b.height > 0.0)
         .ok_or(PxFrameError::WindowNotFound { window_id })?;
-    // A window-local point is meaningful only when the current capture proves
-    // the same frame and scale. Never guess 1× on capture failure.
+    let known = (!cua_driver_core::input_pacing::fixed_waits())
+        .then(|| ScaleKey::read(&bounds))
+        .flatten()
+        .and_then(|key| measured_scales().get(window_id, key));
+    if let Some(scale) = known {
+        return Ok(WindowPxFrame { bounds, scale });
+    }
+    // A window-local point is meaningful only when a capture proved the same
+    // frame and scale. Never guess 1× on capture failure.
     let png = crate::capture::screenshot_window_bytes(window_id).map_err(|e| {
         PxFrameError::CaptureUnavailable {
             window_id,
@@ -126,6 +208,7 @@ pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameE
             reason: e.to_string(),
         })?;
     let scale = validate_capture_frame(window_id, &bounds, pw, ph)?;
+    remember_scale(window_id, &bounds, scale);
     Ok(WindowPxFrame { bounds, scale })
 }
 
@@ -233,6 +316,42 @@ mod tests {
             },
             scale,
         }
+    }
+
+    fn key(width: f64, display_pixels: (u64, u64)) -> ScaleKey {
+        ScaleKey {
+            width,
+            height: 500.0,
+            display: 1,
+            display_pixels,
+        }
+    }
+
+    #[test]
+    fn a_measured_scale_holds_only_for_the_same_window_size_and_display() {
+        let mut scales = MeasuredScales::default();
+        let retina = key(500.0, (1512, 3024));
+        scales.insert(7, retina, 2.0);
+        assert_eq!(scales.get(7, retina), Some(2.0));
+        assert_eq!(scales.get(8, retina), None);
+        assert_eq!(scales.get(7, key(501.0, (1512, 3024))), None);
+        assert_eq!(scales.get(7, key(500.0, (1512, 1512))), None);
+        let moved = ScaleKey {
+            display: 2,
+            ..retina
+        };
+        assert_eq!(scales.get(7, moved), None);
+    }
+
+    #[test]
+    fn measured_scales_stay_bounded() {
+        let mut scales = MeasuredScales::default();
+        let at = key(500.0, (1512, 3024));
+        for id in 0..=MeasuredScales::LIMIT as u32 {
+            scales.insert(id, at, 2.0);
+        }
+        assert!(scales.0.len() <= MeasuredScales::LIMIT);
+        assert_eq!(scales.get(MeasuredScales::LIMIT as u32, at), Some(2.0));
     }
 
     #[test]

@@ -37,6 +37,30 @@ fn key_gap_sleep() {
     std::thread::sleep(key_gap());
 }
 
+/// The gap for text sent to `pid`. An app that answers on its main thread
+/// takes its key events in order and needs none. The default gap stays for an
+/// app that does not answer, for the toolkits that run their own event loop,
+/// and for apps that pass keys on to another system; a host's own value always
+/// holds.
+pub(crate) fn text_key_gap(pid: i32) -> std::time::Duration {
+    let ordered = !cua_driver_core::input_pacing::fixed_waits()
+        && cua_driver_core::key_pacing::host_key_gap().is_none()
+        && key_forwarder_for_pid(pid).is_none()
+        && super::pointer_toolkit::detect(pid).is_none()
+        && super::mouse::app_is_responsive(pid);
+    if ordered {
+        std::time::Duration::ZERO
+    } else {
+        key_gap()
+    }
+}
+
+fn pause(gap: std::time::Duration) {
+    if !gap.is_zero() {
+        std::thread::sleep(gap);
+    }
+}
+
 /// Whether `pid` is Apple's Screen Sharing client.
 pub fn is_screen_sharing_pid(pid: i32) -> bool {
     key_forwarder_for_pid(pid) == Some(KeyForwarder::ScreenSharing)
@@ -101,11 +125,9 @@ pub fn press_key_while(
         )
     };
 
+    let typed = typed_for_app(pid, key_code, flags);
     let [down, up] = pid_key_press(key_code, flags);
-    let (down, up) = (
-        key_event(down.0, down.1, down.2)?,
-        key_event(up.0, up.1, up.2)?,
-    );
+    let (down, up) = (typed_key_event(down, typed)?, typed_key_event(up, typed)?);
     let submit_down = prepare_keyboard_event(pid, &down);
     if !may_send() {
         return Ok(false);
@@ -115,6 +137,43 @@ pub fn press_key_while(
     key_gap_sleep();
     post_keyboard_event(pid, &up);
     Ok(true)
+}
+
+/// [`typed_by_key`] on the current layout for a key sent to `pid`. A key
+/// forwarder relays the key itself and has no use for the character.
+fn typed_for_app(pid: i32, key_code: u16, flags: CGEventFlags) -> Option<char> {
+    if key_forwarder_for_pid(pid).is_some() {
+        return None;
+    }
+    typed_by_key(key_code, flags, current_layout()?.as_ref())
+}
+
+/// The character a key types on `layout`, plain or with Shift; `None` for a
+/// chord and for a key that types none.
+///
+/// A key event that leaves the character out goes through the user's input
+/// method. With Pinyin selected, letters sent to a background window then
+/// start a composition: the text comes out as Chinese, loses its spaces or
+/// swallows the keys after it. An event that names its character is inserted
+/// as it is, whatever input method is selected.
+fn typed_by_key(key_code: u16, flags: CGEventFlags, layout: &KeyLayout) -> Option<char> {
+    let chord = CGEventFlags::CGEventFlagCommand
+        | CGEventFlags::CGEventFlagControl
+        | CGEventFlags::CGEventFlagAlternate
+        | CGEventFlags::CGEventFlagSecondaryFn;
+    if flags.intersects(chord) {
+        return None;
+    }
+    let layer = if flags.contains(CGEventFlags::CGEventFlagShift) {
+        &layout.shifted
+    } else {
+        &layout.plain
+    };
+    layer
+        .iter()
+        .find(|(key, _)| *key == key_code)
+        .map(|&(_, typed)| typed)
+        .filter(|typed| !typed.is_control())
 }
 
 /// The virtual key a control character in typed text stands for.
@@ -266,8 +325,9 @@ fn plan_char_keys(ch: char, layout: Option<&KeyLayout>) -> CharKeys {
 /// typed, and the page never sees a key. The same text sent as real key codes
 /// (what `press_key` posts) lands, with the page unfocused and the user's app
 /// still front. So each character that has a key on this layout goes out as
-/// that key, with Shift as an event flag; a character with no key (non-ASCII)
-/// keeps the Unicode payload. One key pair per character, so a long string
+/// that key, with Shift as an event flag and the character named in the event
+/// ([`typed_by_key`]); a character with no key (non-ASCII) keeps the Unicode
+/// payload. One key pair per character, so a long string
 /// costs more than the batched Unicode path.
 pub fn type_text_while_keys(
     pid: i32,
@@ -277,6 +337,7 @@ pub fn type_text_while_keys(
 ) -> anyhow::Result<usize> {
     let source = agent_event_source()?;
     let layout = current_layout();
+    let gap = text_key_gap(pid);
     let mut sent = 0;
     for ch in text.chars() {
         let (down, up) = match plan_char_keys(ch, layout.as_deref()) {
@@ -286,11 +347,11 @@ pub fn type_text_while_keys(
                 } else {
                     CGEventFlags::CGEventFlagNull
                 };
+                // Named so that an input method leaves it alone: see
+                // `typed_by_key`.
+                let typed = Some(ch).filter(|ch| !ch.is_control());
                 let [down, up] = pid_key_press(code, flags);
-                (
-                    key_event(down.0, down.1, down.2)?,
-                    key_event(up.0, up.1, up.2)?,
-                )
+                (typed_key_event(down, typed)?, typed_key_event(up, typed)?)
             }
             CharKeys::Payload => char_key_events(&source, ch)?,
         };
@@ -300,10 +361,10 @@ pub fn type_text_while_keys(
         }
         Dispatch::current().admit()?;
         submit_down();
-        key_gap_sleep();
+        pause(gap);
         post_keyboard_event(pid, &up);
         if inter_char_delay_ms == 0 {
-            key_gap_sleep();
+            pause(gap);
         } else {
             std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms));
         }
@@ -345,6 +406,18 @@ pub fn type_text_while(
     pid: i32,
     text: &str,
     inter_char_delay_ms: u64,
+    may_send: impl FnMut() -> bool,
+) -> anyhow::Result<usize> {
+    type_text_paced(pid, text, inter_char_delay_ms, text_key_gap(pid), may_send)
+}
+
+/// [`type_text_while`] with the gap between key events already chosen, for a
+/// caller that sends one character at a time.
+pub(crate) fn type_text_paced(
+    pid: i32,
+    text: &str,
+    inter_char_delay_ms: u64,
+    gap: std::time::Duration,
     mut may_send: impl FnMut() -> bool,
 ) -> anyhow::Result<usize> {
     let source = agent_event_source()?;
@@ -367,9 +440,9 @@ pub fn type_text_while(
             }
             Dispatch::current().admit()?;
             submit_down();
-            key_gap_sleep();
+            pause(gap);
             post_keyboard_event(pid, &up);
-            key_gap_sleep();
+            pause(gap);
             sent += chars;
         }
         return Ok(sent);
@@ -383,7 +456,7 @@ pub fn type_text_while(
         }
         Dispatch::current().admit()?;
         submit_down();
-        key_gap_sleep();
+        pause(gap);
         post_keyboard_event(pid, &up);
         // Additional inter-character delay on top of the internal key gap.
         std::thread::sleep(std::time::Duration::from_millis(inter_char_delay_ms));
@@ -424,7 +497,8 @@ pub fn press_key_global(prompt: PromptInput, key: &str, modifiers: &[&str]) -> a
     crate::security_prompt::refuse_frontmost_keys(prompt)?;
 
     // The HID queue reaches the frontmost app, which may be Screen Sharing.
-    let key_code = target_key_code(crate::apps::frontmost_pid(), key, modifiers)?;
+    let front = crate::apps::frontmost_pid();
+    let key_code = target_key_code(front, key, modifiers)?;
     let source = agent_event_source()?;
     let mut active_flags = CGEventFlags::CGEventFlagNull;
     let mut pressed_modifiers: Vec<(u16, CGEventFlags)> = Vec::new();
@@ -453,9 +527,10 @@ pub fn press_key_global(prompt: PromptInput, key: &str, modifiers: &[&str]) -> a
     }
 
     let result = (|| {
-        post_global_key(&source, key_code, true, active_flags)?;
+        let typed = front.and_then(|pid| typed_for_app(pid, key_code, active_flags));
+        post_global_typed_key(&source, key_code, true, active_flags, typed)?;
         key_gap_sleep();
-        post_global_key(&source, key_code, false, active_flags)
+        post_global_typed_key(&source, key_code, false, active_flags, typed)
     })();
 
     release_global_modifiers(&source, &pressed_modifiers, active_flags);
@@ -555,12 +630,24 @@ fn post_global_key(
     key_down: bool,
     flags: CGEventFlags,
 ) -> anyhow::Result<()> {
+    post_global_typed_key(source, key_code, key_down, flags, None)
+}
+
+/// [`post_global_key`] that also names the character the key types, if any.
+fn post_global_typed_key(
+    source: &CGEventSource,
+    key_code: u16,
+    key_down: bool,
+    flags: CGEventFlags,
+    typed: Option<char>,
+) -> anyhow::Result<()> {
     if key_down {
         Dispatch::current().admit()?;
     }
     let event = CGEvent::new_keyboard_event(source.clone(), key_code, key_down)
         .map_err(|_| anyhow::anyhow!("CGEvent keyboard event creation failed"))?;
     event.set_flags(flags);
+    name_typed(&event, typed);
     post_hid_key(&event);
     Ok(())
 }
@@ -736,6 +823,9 @@ pub fn press_key_bare_global(
         .map(|(code, down, flags)| {
             let event = create_bare_keyboard_event(code, down)?;
             event.set_flags(flags);
+            if code == key_code {
+                name_typed(&event, typed_for_app(pid, code, flags));
+            }
             Ok(event)
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
@@ -968,6 +1058,22 @@ fn key_event(key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Resu
     // state cannot leak into a targeted key press.
     event.set_flags(flags);
     Ok(event)
+}
+
+/// [`key_event`] that also names the character the key types, if any.
+fn typed_key_event(
+    (key_code, key_down, flags): (u16, bool, CGEventFlags),
+    typed: Option<char>,
+) -> anyhow::Result<CGEvent> {
+    let event = key_event(key_code, key_down, flags)?;
+    name_typed(&event, typed);
+    Ok(event)
+}
+
+fn name_typed(event: &CGEvent, typed: Option<char>) {
+    if let Some(typed) = typed {
+        event.set_string(typed.encode_utf8(&mut [0; 4]));
+    }
 }
 
 fn post_key_no_auth(
@@ -1837,6 +1943,35 @@ mod tests {
 
     fn code(key: &str, modifiers: &[&str], layout: [&str; 3]) -> u16 {
         chord_key_code(key, modifiers, Some(&self::layout(layout))).unwrap()
+    }
+
+    /// A key names the character it types on the user's layout, so that no
+    /// input method composes it. Chords and keys without a character do not.
+    #[test]
+    fn a_key_press_names_the_character_it_types() {
+        let none = CGEventFlags::CGEventFlagNull;
+        let shift = CGEventFlags::CGEventFlagShift;
+        let command = CGEventFlags::CGEventFlagCommand;
+        let us = layout(US).with_shifted(vec![(0, 'A'), (18, '!')]);
+        assert_eq!(typed_by_key(0, none, &us), Some('a'));
+        assert_eq!(typed_by_key(49, none, &us), Some(' '));
+        assert_eq!(typed_by_key(0, shift, &us), Some('A'));
+        assert_eq!(typed_by_key(18, shift, &us), Some('!'));
+        // The Shift layer was not read for this key.
+        assert_eq!(typed_by_key(1, shift, &us), None);
+        // Return, Tab and the arrow keys type nothing.
+        for code in [36, 48, 123] {
+            assert_eq!(typed_by_key(code, none, &us), None, "{code}");
+        }
+        for chord in [
+            command,
+            command | shift,
+            CGEventFlags::CGEventFlagControl,
+            CGEventFlags::CGEventFlagAlternate,
+        ] {
+            assert_eq!(typed_by_key(0, chord, &us), None, "{chord:?}");
+        }
+        assert_eq!(typed_by_key(0, none, &layout(FRENCH)), Some('q'));
     }
 
     /// HW-106: `cmd+a` on an AZERTY Mac pressed the US A key, which types

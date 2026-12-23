@@ -600,9 +600,10 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "description": "By default the result does not wait for a window the action opens: the same caller's next action or get_window_state for that process names it. \"window\" waits up to 0.1 s and reports it in this result. \"none\" also skips watching whether a web page or menu reacts.",
       "enum": [
        "default",
+       "window",
        "none"
       ],
       "type": "string"
@@ -696,9 +697,10 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "description": "By default the result does not wait for a window the action opens: the same caller's next action or get_window_state for that process names it. \"window\" waits up to 0.1 s and reports it in this result. \"none\" also skips watching whether a web page or menu reacts.",
       "enum": [
        "default",
+       "window",
        "none"
       ],
       "type": "string"
@@ -763,9 +765,10 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "description": "By default the result does not wait for a window the action opens: the same caller's next action or get_window_state for that process names it. \"window\" waits up to 0.1 s and reports it in this result. \"none\" also skips watching whether a web page or menu reacts.",
       "enum": [
        "default",
+       "window",
        "none"
       ],
       "type": "string"
@@ -852,9 +855,10 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "description": "By default the result does not wait for a window the action opens: the same caller's next action or get_window_state for that process names it. \"window\" waits up to 0.1 s and reports it in this result. \"none\" also skips watching whether a web page or menu reacts.",
       "enum": [
        "default",
+       "window",
        "none"
       ],
       "type": "string"
@@ -974,9 +978,10 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "description": "By default the result does not wait for a window the action opens: the same caller's next action or get_window_state for that process names it. \"window\" waits up to 0.1 s and reports it in this result. \"none\" also skips watching whether a web page or menu reacts.",
       "enum": [
        "default",
+       "window",
        "none"
       ],
       "type": "string"
@@ -1092,9 +1097,10 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "description": "By default the result does not wait for a window the action opens: the same caller's next action or get_window_state for that process names it. \"window\" waits up to 0.1 s and reports it in this result. \"none\" also skips watching whether a web page or menu reacts.",
       "enum": [
        "default",
+       "window",
        "none"
       ],
       "type": "string"
@@ -1199,9 +1205,10 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "description": "By default the result does not wait for a window the action opens: the same caller's next action or get_window_state for that process names it. \"window\" waits up to 0.1 s and reports it in this result. \"none\" also skips watching whether a web page or menu reacts.",
       "enum": [
        "default",
+       "window",
        "none"
       ],
       "type": "string"
@@ -1290,9 +1297,10 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "description": "By default the result does not wait for a window the action opens: the same caller's next action or get_window_state for that process names it. \"window\" waits up to 0.1 s and reports it in this result. \"none\" also skips watching whether a web page or menu reacts.",
       "enum": [
        "default",
+       "window",
        "none"
       ],
       "type": "string"
@@ -1372,9 +1380,10 @@
       "type": "integer"
      },
      "post_action_wait": {
-      "description": "\"none\" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process.",
+      "description": "By default the result does not wait for a window the action opens: the same caller's next action or get_window_state for that process names it. \"window\" waits up to 0.1 s and reports it in this result. \"none\" also skips watching whether a web page or menu reacts.",
       "enum": [
        "default",
+       "window",
        "none"
       ],
       "type": "string"

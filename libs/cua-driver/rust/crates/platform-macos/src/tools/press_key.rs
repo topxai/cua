@@ -16,7 +16,7 @@ use cua_driver_core::{
 };
 use libc;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::apps;
 use crate::ax::bindings::{
@@ -97,6 +97,7 @@ fn dispatch_with_ax_oracle(
     pid: i32,
     window_id: Option<u32>,
     explicit_element_ptr: Option<usize>,
+    sent_at: &OnceLock<std::time::Instant>,
     dispatch: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<bool> {
     let (element_ptr, owns_element) = match explicit_element_ptr {
@@ -112,6 +113,7 @@ fn dispatch_with_ax_oracle(
     };
     let before = element_ptr.and_then(|ptr| read_ax_key_state(pid, window_id, ptr));
     let result = dispatch();
+    let _ = sent_at.set(std::time::Instant::now());
     // Native controls normally publish their new value/selection on the next
     // run-loop turn. Read the exact retained element until it changes, so a
     // focus move cannot become false confirmation from a different control,
@@ -135,7 +137,7 @@ fn dispatch_with_ax_oracle(
 /// Longest the oracle waits for the element to publish the key's effect.
 const AX_ORACLE_WAIT: std::time::Duration = std::time::Duration::from_millis(60);
 /// Interval between the oracle's reads of the element.
-const AX_ORACLE_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+const AX_ORACLE_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Read `done` every `poll` until it holds or `wait` passes; whether it held.
 fn poll_until(
@@ -652,6 +654,10 @@ impl Tool for PressKeyTool {
         let snapshot = WindowChangeDetector::snapshot(prior_front);
         let prompt = PromptInput::from_args(&args);
 
+        // When the key went out, so the read-back after it counts towards the
+        // window watch.
+        let sent_at = Arc::new(OnceLock::new());
+        let key_sent = Arc::clone(&sent_at);
         let result = focus_guard::with_focus_suppressed(
             (!fg).then_some(pid),
             prior_front,
@@ -679,7 +685,7 @@ impl Tool for PressKeyTool {
                         if let Some(route) =
                             crate::windows::PanelRoute::find(pid, Some(wid), true)
                         {
-                            return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
+                            return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, &key_sent, || {
                                 if crate::input::keyboard::press_key_while(
                                     route.recipient,
                                     &key,
@@ -694,7 +700,7 @@ impl Tool for PressKeyTool {
                                 }
                             });
                         }
-                        return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
+                        return dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, &key_sent, || {
                             crate::input::skylight::with_foreground_hid_activation(
                                 pid as libc::pid_t,
                                 wid,
@@ -729,7 +735,7 @@ impl Tool for PressKeyTool {
                         return Ok(false);
                     }
                     // background (default): auth-envelope post, no raise.
-                    dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, || {
+                    dispatch_with_ax_oracle(pid, window_id, pre_focus_ptr, &key_sent, || {
                         crate::input::ax_actions::with_confirmed_key_focus(
                             pre_focus_ptr,
                             crate::input::ax_actions::focus_element,
@@ -750,6 +756,10 @@ impl Tool for PressKeyTool {
         )
         .await;
 
+        let snapshot = match sent_at.get() {
+            Some(&at) => snapshot.acted_at(at),
+            None => snapshot,
+        };
         let changes = super::finish_window_observation(snapshot).await;
 
         let delivery_outcome = match result {

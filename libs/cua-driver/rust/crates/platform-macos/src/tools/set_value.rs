@@ -333,6 +333,8 @@ impl Tool for SetValueTool {
         // holds the value; the result need not wait out the window-change
         // report window for it. Web content's AX echo proves nothing, so it
         // keeps the full wait.
+        let taken = matches!(&result, Ok(Ok(outcome)) if outcome.verified == Some(true));
+        let snapshot = snapshot.taken(taken && !ax_echo_surface);
         let changes = match &result {
             Ok(Ok(outcome)) if !ax_echo_surface && outcome.verified == Some(true) => {
                 let settled = watch_field_settle(settle_guard, outcome.value.clone());
@@ -828,9 +830,16 @@ fn keystrokes_for_host(plan: WritePlan, host: TextFieldHost) -> WritePlan {
     }
 }
 
+/// Longest wait for an end-of-edit gesture to take effect before the value is
+/// read back.
 const COMMIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// Longest wait for a focus write to hold.
 const FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(60);
+/// How long a focus write must have held to count as kept, and how often it is
+/// read.
+const FOCUS_STABLE: std::time::Duration = std::time::Duration::from_millis(10);
+const FOCUS_POLL: std::time::Duration = std::time::Duration::from_millis(2);
 
 pub(super) fn is_binding_target_role(role: &str, subrole: &str) -> bool {
     role == "AXTextField" && !matches!(subrole, "AXSearchField" | "AXSecureTextField")
@@ -954,7 +963,19 @@ fn refused_keystroke_plan(plan: &WritePlan, advertised: &[String]) -> Option<Wri
 fn take_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
     for _ in 0..2 {
         let _ = crate::input::ax_actions::focus_element(element_ptr);
-        std::thread::sleep(FOCUS_SETTLE);
+        if cua_driver_core::input_pacing::fixed_waits() {
+            std::thread::sleep(FOCUS_SETTLE);
+        } else {
+            let started = std::time::Instant::now();
+            cua_driver_core::input_pacing::wait_until_stable(
+                FOCUS_SETTLE,
+                FOCUS_POLL,
+                FOCUS_STABLE,
+                || crate::input::ax_actions::is_element_focused(pid, element_ptr),
+                || started.elapsed(),
+                std::thread::sleep,
+            );
+        }
         if crate::input::ax_actions::is_element_focused(pid, element_ptr) {
             return true;
         }
@@ -994,16 +1015,9 @@ fn needs_clear_first(current: &str, value: &str) -> bool {
 
 /// Whether the field shows `expected` within [`KEY_CONFIRM_TIMEOUT`].
 fn await_value(element: AXUIElementRef, expected: &str) -> bool {
-    let deadline = std::time::Instant::now() + KEY_CONFIRM_TIMEOUT;
-    loop {
-        if unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(expected) {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
+    cua_driver_core::input_pacing::poll_within(KEY_CONFIRM_TIMEOUT, || {
+        unsafe { copy_string_attr(element, "AXValue") }.as_deref() == Some(expected)
+    })
 }
 
 /// The first typed key never showed in the field, which still reads as it
@@ -1047,6 +1061,7 @@ fn type_confirmed(
 ) -> anyhow::Result<(bool, Option<usize>)> {
     let total = value.chars().count();
     let mut typed = String::with_capacity(value.len());
+    let gap = crate::input::keyboard::text_key_gap(pid);
     for (sent, ch) in value.chars().enumerate() {
         if !keys_reach(pid, element_ptr, window_id) {
             anyhow::bail!(
@@ -1055,7 +1070,7 @@ fn type_confirmed(
             );
         }
         let mut key = [0u8; 4];
-        crate::input::keyboard::type_text_with_delay(pid, ch.encode_utf8(&mut key), 0)?;
+        crate::input::keyboard::type_text_paced(pid, ch.encode_utf8(&mut key), 0, gap, || true)?;
         typed.push(ch);
         if !await_value(element, &typed) {
             if sent == 0 && first_key_never_landed(element, baseline) {
@@ -1081,6 +1096,7 @@ fn keys_reach(pid: i32, element_ptr: usize, window_id: u32) -> bool {
 /// After a dispatched gesture and a settle, whether the field still holds
 /// `requested`; `None` when its value could not be read.
 fn settled_value_survived(
+    pid: i32,
     element: AXUIElementRef,
     requested: &str,
     numeric: bool,
@@ -1089,7 +1105,12 @@ fn settled_value_survived(
     if !dispatched {
         return Some(false);
     }
-    std::thread::sleep(COMMIT_SETTLE);
+    // Ending the edit runs the field's formatter and validation before focus
+    // moves on. A gesture that leaves focus in the field (Return in a search
+    // field) shows nothing, so it gets the full time.
+    cua_driver_core::input_pacing::confirm_within(COMMIT_SETTLE, || {
+        focus_moved_off(pid, element as usize)
+    });
     let after = unsafe { copy_string_attr(element, "AXValue") }?;
     Some(value_equal(&after, requested, numeric))
 }
@@ -1115,14 +1136,14 @@ fn commit_written_value(
         WritePlan::Retype(_) => unreachable!("the retype route does not write AXValue"),
         WritePlan::ValueThenConfirm => {
             let dispatched = unsafe { perform_action(element, "AXConfirm") } == kAXErrorSuccess;
-            let survived = settled_value_survived(element, requested, numeric, dispatched);
+            let survived = settled_value_survived(pid, element, requested, numeric, dispatched);
             judge_commit(dispatched, survived, false, "AXConfirm")
         }
         WritePlan::ValueThenKey(key) => {
             let focused = take_keyboard_focus(pid, element as usize)
                 && keys_reach(pid, element as usize, window_id);
             let dispatched = focused && crate::input::keyboard::press_key(pid, key, &[]).is_ok();
-            let survived = settled_value_survived(element, requested, numeric, dispatched);
+            let survived = settled_value_survived(pid, element, requested, numeric, dispatched);
             judge_commit(dispatched, survived, false, key)
         }
     }
@@ -1339,11 +1360,14 @@ fn set_value_blocking(
             // settle before calling it not applied.
             let secure = unsafe { copy_string_attr(element, "AXSubrole") }.as_deref()
                 == Some("AXSecureTextField");
-            for _ in 0..NOT_APPLIED_REREADS {
+            let focused_first = webkit_field
+                && !secure
+                && unsafe { copy_bool_attr(element, "AXFocused") } != Some(true);
+            for _ in 0..unapplied_rereads(focused_first) {
                 if secure || !write_not_applied(verified, changed) {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(NOT_APPLIED_POLL);
                 unsafe {
                     crate::ax::enablement::flush_pending_web_updates_for_element(pid, element)
                 };
@@ -1367,7 +1391,7 @@ fn set_value_blocking(
                 {
                     focused_retry = true;
                     for _ in 0..NOT_APPLIED_REREADS {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        std::thread::sleep(NOT_APPLIED_POLL);
                         unsafe {
                             crate::ax::enablement::flush_pending_web_updates_for_element(
                                 pid, element,
@@ -1562,8 +1586,22 @@ fn honest_verdict(
     }
 }
 
-/// Re-reads (100 ms apart) before an unchanged value counts as not applied.
-const NOT_APPLIED_REREADS: usize = 3;
+/// Re-reads before an unchanged value counts as not applied.
+const NOT_APPLIED_REREADS: usize = 30;
+/// Gap before each of those reads.
+const NOT_APPLIED_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// How often an unchanged value is read again. A WebKit field that is not
+/// focused ignores the write for good, so it soon goes on to the retry that
+/// focuses it first; writing the same value again changes nothing if the
+/// first write was only late.
+fn unapplied_rereads(needs_focus_first: bool) -> usize {
+    if needs_focus_first && !cua_driver_core::input_pacing::fixed_waits() {
+        3
+    } else {
+        NOT_APPLIED_REREADS
+    }
+}
 
 /// The read-back did not match and the value did not move: the app accepted
 /// the accessibility write (LibreOffice Calc cells do) but did not apply it.
@@ -1669,7 +1707,7 @@ fn retype_blocking(
     // end key to another control, so the key goes only to this field.
     let dispatched = keys_reach(pid, element_ptr, window_id)
         && crate::input::keyboard::press_key(pid, end, &[]).is_ok();
-    let survived = settled_value_survived(element, value, false, dispatched);
+    let survived = settled_value_survived(pid, element, value, false, dispatched);
     let edit_ended = dispatched && focus_moved_off(pid, element_ptr);
     let (committed, commit_detail) = judge_commit(dispatched, survived, edit_ended, end);
 

@@ -259,9 +259,11 @@ fn key_focus_of_pid(pid: pid_t) -> KeyFocus {
     }
 }
 
-/// Settle time between the key-window records. Without it the app can drop
-/// the focus record while it is still handling the defocus (measured on
-/// LibreOffice 26.8: about half the switches failed without a pause).
+/// Longest settle time between the key-window records. Without it the app can
+/// drop the focus record while it is still handling the defocus (measured on
+/// LibreOffice 26.8: about half the switches failed without a pause). An
+/// AppKit app shows that it has handled each record by the active state it
+/// reports; LibreOffice does more than that, so it always gets the full time.
 const KEY_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 
 /// Move key status inside `pid` from `current` to `target` without activating
@@ -289,17 +291,23 @@ pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) ->
     let send = |record: &[u8; 0xF8]| {
         note_post_status(unsafe { post(psn.as_ptr() as *const c_void, record.as_ptr()) })
     };
+    use crate::input::pointer_toolkit::{detect, PointerReadingToolkit};
+    let slow = detect(pid) == Some(PointerReadingToolkit::Vcl);
     let mut ok = true;
     if let Some(current) = defocused(current, target) {
         let mut defocus = focus_record(current);
         defocus[0x8A] = 0x02;
         ok &= send(&defocus);
-        std::thread::sleep(KEY_RECORD_SETTLE);
+        if slow {
+            std::thread::sleep(KEY_RECORD_SETTLE);
+        } else {
+            crate::input::mouse::confirm_inactive(pid, KEY_RECORD_SETTLE);
+        }
     }
     let mut focus = focus_record(target);
     focus[0x8A] = 0x01;
     ok &= send(&focus);
-    std::thread::sleep(KEY_RECORD_SETTLE);
+    crate::input::mouse::confirm_active(pid, ok && !slow, KEY_RECORD_SETTLE);
     for event_kind in [0x01, 0x02] {
         ok &= send(&make_key_window_record(target, event_kind));
     }
@@ -317,9 +325,43 @@ fn defocused(current: Option<u32>, target: u32) -> Option<u32> {
 /// trails the post; a never-active LibreOffice shows it last, when a focused
 /// element appears. The caller re-reads and decides.
 fn await_key_focus(pid: pid_t, target: u32, budget: std::time::Duration) {
-    desktop().confirm(std::time::Instant::now() + budget, || {
-        key_focus_of_pid(pid).settled_on(target)
+    use crate::input::pointer_toolkit::{detect, PointerReadingToolkit};
+    use cua_driver_core::input_pacing::{fixed_waits, poll_within};
+    await_key_focus_on(
+        budget,
+        !fixed_waits() && detect(pid) != Some(PointerReadingToolkit::Vcl),
+        |cap, ready| poll_within(cap, ready),
+        || key_focus_of_pid(pid).settled_on(target),
+        || {
+            key_focus_of_pid(pid).routes_to(target)
+                && crate::input::mouse::confirm_active(pid, true, std::time::Duration::ZERO)
+        },
+    );
+}
+
+/// How long an app that is active with the target as its focused window still
+/// gets to name a focused element.
+const FOCUSED_ELEMENT_GRACE: std::time::Duration = std::time::Duration::from_millis(40);
+
+/// [`await_key_focus`] on injected reads. A WebKit view may name no focused
+/// element for as long as it is asked, so with `active_is_enough` an app that
+/// already routes keys to the target gets [`FOCUSED_ELEMENT_GRACE`] and not
+/// the whole `budget`.
+fn await_key_focus_on(
+    budget: std::time::Duration,
+    active_is_enough: bool,
+    poll: impl Fn(std::time::Duration, &mut dyn FnMut() -> bool) -> bool,
+    mut settled: impl FnMut() -> bool,
+    mut routed_and_active: impl FnMut() -> bool,
+) {
+    let mut is_settled = false;
+    let ended = poll(budget, &mut || {
+        is_settled = settled();
+        is_settled || (active_is_enough && routed_and_active())
     });
+    if ended && !is_settled {
+        poll(FOCUSED_ELEMENT_GRACE.min(budget), &mut settled);
+    }
 }
 
 /// Name the window that holds key focus in a refused-key message, so the next
@@ -2127,6 +2169,39 @@ mod key_prime_tests {
     use super::{defocused, prime_exact_window_key, restore_target, KeyFocus, KeyPrime};
     use crate::ax::exact_target::AxWindowId;
     use std::cell::Cell;
+
+    /// An app that names no focused element (WebKit) does not use up the whole
+    /// wait once it is active with the target as its focused window.
+    #[test]
+    fn an_active_app_without_a_focused_element_gets_only_the_grace() {
+        use std::time::Duration;
+        let waits = |active_is_enough: bool, settled_on_read: Option<u32>, active: bool| {
+            let (spent, reads) = (std::cell::RefCell::new(Vec::new()), Cell::new(0));
+            super::await_key_focus_on(
+                Duration::from_millis(400),
+                active_is_enough,
+                |cap, ready| {
+                    let done = ready() || ready();
+                    spent.borrow_mut().push((cap.as_millis(), done));
+                    done
+                },
+                || {
+                    reads.set(reads.get() + 1);
+                    settled_on_read.is_some_and(|read| reads.get() >= read)
+                },
+                || active,
+            );
+            spent.into_inner()
+        };
+        assert_eq!(waits(true, Some(1), true), [(400, true)]);
+        assert_eq!(waits(true, None, true), [(400, true), (40, false)]);
+        assert_eq!(waits(true, Some(3), true), [(400, true), (40, true)]);
+        // LibreOffice, and the fixed waits: only a focused element ends it.
+        assert_eq!(waits(false, None, true), [(400, false)]);
+        assert_eq!(waits(false, Some(2), true), [(400, true)]);
+        // Not active: the whole budget is spent first, as before.
+        assert_eq!(waits(true, None, false), [(400, false)]);
+    }
 
     fn at(window: Option<u32>, element_window: Option<u32>) -> KeyFocus {
         KeyFocus {

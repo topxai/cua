@@ -391,6 +391,7 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
                 }
             };
             pressed = true;
+            let open_before = crate::windows::menu_window_ids(pid);
             let error = perform_action(target, action);
             CFRelease(target as CFTypeRef);
             if error != kAXErrorSuccess {
@@ -399,7 +400,7 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
                 ));
             }
             if depth + 1 != path.len() {
-                std::thread::sleep(Duration::from_millis(80));
+                wait_until_level_open(pid, open_before.as_deref());
             }
         }
         Ok(())
@@ -874,7 +875,23 @@ unsafe fn item_is_save(item: AXUIElementRef) -> bool {
 /// How long a disabled item gets to enable after its window becomes key, and
 /// how often it is re-read.
 const ENABLE_WAIT: Duration = Duration::from_millis(600);
-const ENABLE_POLL: Duration = Duration::from_millis(40);
+const ENABLE_POLL: Duration = Duration::from_millis(5);
+/// How long the pressed item's action gets before the app is told it is not
+/// active. Nothing reports that the action has run, so this is always spent.
+const DEFOCUS_SETTLE: Duration = Duration::from_millis(40);
+/// Longest wait for a pressed menu level to open.
+const LEVEL_OPEN_SETTLE: Duration = Duration::from_millis(80);
+
+/// Wait for the menu level just pressed to open. AppKit builds and validates a
+/// menu's items before it shows the menu, so its window on screen means they
+/// are current. `before` holds the app's menu windows from before the press.
+fn wait_until_level_open(pid: i32, before: Option<&[u32]>) {
+    cua_driver_core::input_pacing::confirm_within(LEVEL_OPEN_SETTLE, || {
+        before.is_some_and(|before| {
+            crate::windows::new_menu_windows(pid, before).is_some_and(|new| new > 0)
+        })
+    });
+}
 
 /// How a requested window compares with the app's live focused/main context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1265,7 +1282,7 @@ unsafe fn invoke_path_in_background(
     if records_tried {
         // The app still believes it is active; tell it otherwise so it does
         // not draw or route input as the front app behind the user's window.
-        std::thread::sleep(ENABLE_POLL);
+        std::thread::sleep(DEFOCUS_SETTLE);
         defocus_if_still_background(pid, window_id);
     }
     result
@@ -1397,6 +1414,7 @@ unsafe fn press_in_opened_menus(
                 return Ok(false);
             }
             let actions = copy_action_names(level);
+            let open_before = crate::windows::menu_window_ids(pid);
             // Opening a menu can replace its children: only open an item
             // that still opens a menu, so a same-titled command that took
             // its place is never pressed, and only for the requested window.
@@ -1426,7 +1444,7 @@ unsafe fn press_in_opened_menus(
                     "invoke_menu: path segment {depth} could not be opened in the background"
                 )));
             }
-            std::thread::sleep(Duration::from_millis(80));
+            wait_until_level_open(pid, open_before.as_deref());
         }
         let item = resolve(path, shortcut)?;
         wait_until_enabled(item);
@@ -1567,7 +1585,7 @@ pub(super) async fn run_in_background(
             if posted {
                 // The key records include the activation record; tell the app
                 // it is not active, as the enablement path does.
-                std::thread::sleep(ENABLE_POLL);
+                std::thread::sleep(DEFOCUS_SETTLE);
                 defocus_if_still_background(pid, window_id);
             }
         }

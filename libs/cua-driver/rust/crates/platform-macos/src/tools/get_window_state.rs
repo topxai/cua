@@ -124,7 +124,7 @@ fn verified_capture(
     bounds: &crate::windows::WindowBounds,
     capture: impl FnOnce() -> anyhow::Result<crate::capture::CapturedImage>,
 ) -> Result<(crate::capture::CapturedImage, u32, u32, f64), super::px_frame::PxFrameError> {
-    use super::px_frame::{validate_capture_frame, PxFrameError};
+    use super::px_frame::{remember_scale, validate_capture_frame, PxFrameError};
     let validate = |raw: anyhow::Result<crate::capture::CapturedImage>| {
         let (raw, w, h) = (|| -> anyhow::Result<_> {
             let raw = raw?;
@@ -136,6 +136,7 @@ fn verified_capture(
             reason: e.to_string(),
         })?;
         let scale = validate_capture_frame(window_id, bounds, w, h)?;
+        remember_scale(window_id, bounds, scale);
         Ok((raw, w, h, scale))
     };
     if let Some(raw) = prefetched {
@@ -223,6 +224,12 @@ fn own_renderer_app(pid: i32) -> bool {
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
     bundles_own_renderer(names.iter().map(String::as_str))
+}
+
+/// Whether `pid` may show Chromium content: a Chromium browser, or an app that
+/// bundles a renderer of its own (Electron, CEF).
+pub(super) fn may_embed_chromium(pid: i32) -> bool {
+    chromium_browser_window(pid) || own_renderer_app(pid)
 }
 
 fn chromium_browser_window(pid: i32) -> bool {
@@ -1019,6 +1026,14 @@ impl Tool for GetWindowStateTool {
         ) {
             structured["web_content_pending"] = serde_json::json!(note);
             content.push(Content::text(note));
+        }
+        if !observation_only {
+            let appeared = crate::window_change_detector::appeared_since_last_action();
+            if let Some(note) = crate::window_change_detector::appeared_note(&appeared) {
+                content.push(Content::text(note));
+                structured["earlier_new_windows"] =
+                    crate::window_change_detector::window_identities(&appeared);
+            }
         }
         cua_driver_core::window_inspection::mark_browser_chrome_capture_coverage(
             &mut structured,

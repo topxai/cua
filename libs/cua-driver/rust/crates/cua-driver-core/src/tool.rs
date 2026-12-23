@@ -2730,9 +2730,24 @@ impl ToolRegistry {
                 .for_target(target)
                 .scope(async {
                     let invoke = tool.invoke(args.clone());
-                    if cua_driver_contract::is_desktop_action_result_tool(name) {
+                    // An element_token names its process as well.
+                    let pid = args["pid"].as_u64().or_else(|| {
+                        let (pid, _) = self.window_for_token(&args)?;
+                        u64::try_from(pid).ok()
+                    });
+                    if tool.def().read_only {
                         self.action_cursor
-                            .observe(identity.owner(), args["pid"].as_u64(), invoke)
+                            .settle_for_read(identity.owner(), pid)
+                            .await;
+                    }
+                    if cua_driver_contract::is_desktop_action_result_tool(name) {
+                        self.action_cursor.settle_for_action(pid).await;
+                        self.action_cursor
+                            .observe(identity.owner(), pid, invoke)
+                            .await
+                    } else if name == "get_window_state" {
+                        self.action_cursor
+                            .observe_read(identity.owner(), pid, invoke)
                             .await
                     } else {
                         invoke.await
@@ -5710,15 +5725,15 @@ resources:
             }
         };
 
-        // Omitted keeps the wait.
+        // Omitted returns without waiting where the adapter can.
         let result = registry
             .invoke_with_context("click", json!({}), standard_context())
             .await;
         assert_ne!(result.is_error, Some(true), "{result:?}");
 
-        // "default" and "none" reach the adapter through the task-local scope
-        // on macOS; elsewhere the closed schema refuses the argument.
-        for value in ["default", "none"] {
+        // Every value reaches the adapter through the task-local scope on
+        // macOS; elsewhere the closed schema refuses the argument.
+        for value in ["default", "window", "none"] {
             let result = registry
                 .invoke_with_context(
                     "click",
@@ -5734,17 +5749,18 @@ resources:
         }
         let expected: &[PostActionWait] = if SKIP_SUPPORTED {
             &[
-                PostActionWait::Default,
-                PostActionWait::Default,
+                PostActionWait::Later,
+                PostActionWait::Later,
+                PostActionWait::Report,
                 PostActionWait::None,
             ]
         } else {
-            &[PostActionWait::Default]
+            &[PostActionWait::Report]
         };
         assert_eq!(seen.lock().unwrap().as_slice(), expected);
         assert_eq!(
             current(),
-            PostActionWait::Default,
+            PostActionWait::Report,
             "the choice must not leak"
         );
 

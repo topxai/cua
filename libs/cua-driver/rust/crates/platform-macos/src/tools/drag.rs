@@ -77,7 +77,7 @@ fn def() -> &'static ToolDef {
                     "type": "integer",
                     "minimum": 0,
                     "maximum": 10000,
-                    "description": "Wall-clock duration of the drag path between mouseDown and mouseUp. Default: 500."
+                    "description": "Wall-clock duration of the drag path between mouseDown and mouseUp. Default: 500, or 200 for a background drag on a window that confirms it is ready and is not Chromium-based."
                 },
                 "steps": {
                     "type": "integer",
@@ -140,7 +140,7 @@ impl Tool for DragTool {
             {
                 return refusal;
             }
-            let duration_ms = input.duration_ms.unwrap_or(500).min(10_000);
+            let duration_ms = input.duration_ms.unwrap_or(DEFAULT_DURATION_MS).min(10_000);
             let steps = input.steps.unwrap_or(20).clamp(1, 200) as usize;
             let modifiers = input.modifier.unwrap_or_default();
             let button = match input.button.unwrap_or(ClickButton::Left) {
@@ -240,7 +240,7 @@ impl Tool for DragTool {
             return window_id_required(fg);
         };
         let window_id = Some(wid);
-        let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
+        let requested_ms = args.opt_u64("duration_ms").map(|ms| ms.min(10_000));
         let steps = (args.u64_or("steps", 20) as usize).clamp(1, 200);
         let from_zoom = args.bool_or("from_zoom", false);
         let button_str = args.str_or("button", "left");
@@ -331,7 +331,7 @@ impl Tool for DragTool {
                         (to_lx, to_ly),
                         (from_sx, from_sy),
                         (to_sx, to_sy),
-                        duration_ms,
+                        requested_ms.unwrap_or(DEFAULT_DURATION_MS),
                         steps,
                         &modifiers,
                         button,
@@ -380,23 +380,25 @@ impl Tool for DragTool {
             }
             _ => None,
         };
-        let focus_without_raise = if fg {
-            false
+        let activation = if fg {
+            None
         } else {
             match spawn_blocking(move || {
                 crate::input::mouse::prepare_background_pixel_click(pid, wid)
             })
             .await
             {
-                Ok(activated) => {
-                    if !activated && crate::input::skylight::windowserver_connection_invalid() {
+                Ok(activation) => {
+                    if !activation.posted
+                        && crate::input::skylight::windowserver_connection_invalid()
+                    {
                         return super::windowserver_connection_refusal(pid, Some(wid));
                     }
                     crate::cursor::overlay::send_command(
                         cursor_key.clone(),
                         cursor_overlay::OverlayCommand::PinAbove(wid as u64),
                     );
-                    activated
+                    Some(activation)
                 }
                 Err(error) => {
                     return ToolResult::error(format!(
@@ -405,6 +407,18 @@ impl Tool for DragTool {
                 }
             }
         };
+
+        let duration_ms = requested_ms.unwrap_or_else(|| {
+            default_duration_ms(activation.is_some_and(|a| a.confirmed), || {
+                super::get_window_state::may_embed_chromium(pid)
+            })
+        });
+        let images_before = if fg {
+            Default::default()
+        } else {
+            drag_image_windows(pid)
+        };
+        let images_at_start = images_before.clone();
 
         // Dispatch blocking drag synthesis.
         let mods_owned = modifiers.clone();
@@ -472,7 +486,6 @@ impl Tool for DragTool {
                     // at the last dragged point, so the gesture holds the
                     // drop point until the image goes away. A session that
                     // outlives the hold did not drop there.
-                    let before = drag_image_windows(pid);
                     let outcome = crate::input::mouse::drag_at_xy_background(
                         pid,
                         (from_sx, from_sy),
@@ -484,7 +497,7 @@ impl Tool for DragTool {
                         &m,
                         button,
                         observe,
-                        || !drag_image_windows(pid).is_subset(&before),
+                        || !drag_image_windows(pid).is_subset(&images_before),
                     )?;
                     use crate::input::mouse::BackgroundDragOutcome;
                     Ok(match outcome {
@@ -493,13 +506,6 @@ impl Tool for DragTool {
                         }
                         BackgroundDragOutcome::DragSession { ended: true } => {
                             BackgroundDrag::SessionDropped
-                        }
-                        // A session that showed only after the release is
-                        // sliding its image back: nothing dropped.
-                        BackgroundDragOutcome::Completed
-                            if !drag_image_windows(pid).is_subset(&before) =>
-                        {
-                            BackgroundDrag::SessionOpen
                         }
                         BackgroundDragOutcome::Completed => BackgroundDrag::Gesture,
                     })
@@ -521,6 +527,7 @@ impl Tool for DragTool {
                 .update_position(&cursor_key, to_sx, to_sy);
         }
 
+        let snapshot = snapshot.acted_at(std::time::Instant::now());
         if !fg {
             super::click::restore_user_focus_after_background_pixel(
                 undo,
@@ -528,12 +535,25 @@ impl Tool for DragTool {
                 prior_front,
                 prior_key_wid,
                 window_id,
-                focus_without_raise,
+                activation,
             )
             .await;
         }
 
         let changes = super::finish_window_observation(snapshot).await;
+        // A drag-and-drop session that showed only after the release is
+        // sliding its image back: nothing dropped. The window watch above gave
+        // it the time to show.
+        let result = result.map(|outcome| {
+            outcome.map(|drag| match drag {
+                BackgroundDrag::Gesture
+                    if !fg && !drag_image_windows(pid).is_subset(&images_at_start) =>
+                {
+                    BackgroundDrag::SessionOpen
+                }
+                other => other,
+            })
+        });
 
         crate::cursor::overlay::send_command(
             cursor_key.clone(),
@@ -600,7 +620,7 @@ impl Tool for DragTool {
                 "verified": false,
                 "effect": "unverifiable",
                 "drag_session": outcome == BackgroundDrag::SessionDropped,
-                "focus_without_raise": focus_without_raise
+                "focus_without_raise": activation.is_some_and(|a| a.posted)
             })),
             Ok(Err(e)) => crate::security_prompt::tool_result(&e)
                 .unwrap_or_else(|| ToolResult::error(format!("drag failed: {e}"))),
@@ -859,6 +879,24 @@ const ELECTRON_BACKGROUND_DRAG_UNAVAILABLE: &str = "Background drag is unavailab
      Use the app's own controls (a button, menu item or keyboard route) or, if the user allows \
      the window to come forward, retry with delivery_mode:\"foreground\".";
 
+/// Path time of a drag the caller gave no duration for.
+const DEFAULT_DURATION_MS: u64 = 500;
+/// The same for a background window that confirmed it is ready: about twelve
+/// display frames, enough for the target to follow the path.
+const CONFIRMED_DURATION_MS: u64 = 200;
+
+/// Chromium keeps the full time. It reads the held button from the hardware,
+/// so a page sees a background drag as moves with no button down and lets go
+/// of a captured pointer: a slider thumb then follows only while each frame's
+/// step stays inside it.
+fn default_duration_ms(confirmed: bool, chromium: impl FnOnce() -> bool) -> u64 {
+    if confirmed && !chromium() {
+        CONFIRMED_DURATION_MS
+    } else {
+        DEFAULT_DURATION_MS
+    }
+}
+
 fn drag_image_windows(pid: i32) -> std::collections::HashSet<u32> {
     crate::windows::pid_on_screen_windows_any_layer(pid)
         .into_iter()
@@ -926,6 +964,13 @@ mod tests {
             assert_eq!(structured["code"], "window_id_required");
             assert_eq!(structured["effect"], "refused");
         }
+    }
+
+    #[test]
+    fn only_a_confirmed_window_without_chromium_gets_the_short_default() {
+        assert_eq!(super::default_duration_ms(true, || false), 200);
+        assert_eq!(super::default_duration_ms(true, || true), 500);
+        assert_eq!(super::default_duration_ms(false, || false), 500);
     }
 
     #[test]

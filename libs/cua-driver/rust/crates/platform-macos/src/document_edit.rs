@@ -170,6 +170,10 @@ unsafe fn document_path(element: AXUIElementRef) -> Option<std::path::PathBuf> {
     crate::apple_events::file_url_to_path(&url?)
 }
 
+/// Longest wait for the backspace to land, and before it for the space.
+const NET_ZERO_SETTLE: Duration = Duration::from_millis(150);
+const SPACE_SETTLE: Duration = Duration::from_millis(60);
+
 /// Type a space and a backspace into `element` and check the text did not
 /// move.
 unsafe fn send_net_zero_edit(
@@ -181,19 +185,49 @@ unsafe fn send_net_zero_edit(
         caret_to_end_of(element);
     }
     let _ = crate::input::ax_actions::focus_element(element as usize);
-    let before = copy_string_attr(element, "AXValue");
-    if crate::input::keyboard::press_key(pid, "space", &[]).is_err()
-        || crate::input::keyboard::press_key(pid, "delete", &[]).is_err()
-    {
-        return DocumentEdited::NotMarked;
-    }
-    // Let the two keys land, then check they cancelled out.
-    std::thread::sleep(Duration::from_millis(150));
-    if copy_string_attr(element, "AXValue") == before {
+    let fixed = cua_driver_core::input_pacing::fixed_waits();
+    let undone = net_zero_edit(
+        || {
+            if !fixed {
+                crate::ax::enablement::flush_pending_web_updates_for_element(pid, element);
+            }
+            copy_string_attr(element, "AXValue")
+        },
+        |key| crate::input::keyboard::press_key(pid, key, &[]).is_ok(),
+        !fixed,
+        |cap, ready| cua_driver_core::input_pacing::poll_within(cap, ready),
+        std::thread::sleep,
+    );
+    if undone {
         DocumentEdited::Marked
     } else {
         DocumentEdited::NotMarked
     }
+}
+
+/// [`send_net_zero_edit`] on injected reads and keys. The text unchanged after
+/// both keys may only mean that neither has landed, so without having seen the
+/// space the whole settle time passes before the text is compared.
+fn net_zero_edit(
+    read: impl Fn() -> Option<String>,
+    mut press: impl FnMut(&str) -> bool,
+    watch: bool,
+    poll: impl Fn(Duration, &mut dyn FnMut() -> bool) -> bool,
+    mut sleep: impl FnMut(Duration),
+) -> bool {
+    let before = read();
+    if !press("space") {
+        return false;
+    }
+    let space_seen = watch && before.is_some() && poll(SPACE_SETTLE, &mut || read() != before);
+    if !press("delete") {
+        return false;
+    }
+    if space_seen {
+        return poll(NET_ZERO_SETTLE, &mut || read() == before);
+    }
+    sleep(NET_ZERO_SETTLE);
+    read() == before
 }
 
 /// The CGWindowID of the window `element` sits in.
@@ -225,5 +259,38 @@ unsafe fn caret_to_end_of(element: AXUIElementRef) {
         let attr = CFString::new("AXSelectedTextRange");
         let _ = AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), value as _);
         core_foundation::base::CFRelease(value as _);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A field whose shown text follows the keys at once, or never does.
+    #[test]
+    fn a_net_zero_edit_waits_out_the_settle_only_when_the_space_is_not_seen() {
+        use std::cell::{Cell, RefCell};
+        let run = |shows_keys: bool, takes_delete: bool, watch: bool| {
+            let (text, slept) = (RefCell::new("hi".to_owned()), Cell::new(Duration::ZERO));
+            let undone = net_zero_edit(
+                || Some(text.borrow().clone()),
+                |key| {
+                    if shows_keys && key == "space" {
+                        text.borrow_mut().push(' ');
+                    } else if shows_keys && takes_delete {
+                        text.borrow_mut().pop();
+                    }
+                    true
+                },
+                watch,
+                |_, ready| ready(),
+                |time| slept.set(slept.get() + time),
+            );
+            (undone, slept.get())
+        };
+        assert_eq!(run(true, true, true), (true, Duration::ZERO));
+        assert_eq!(run(true, false, true), (false, Duration::ZERO));
+        assert_eq!(run(false, true, true), (true, NET_ZERO_SETTLE));
+        assert_eq!(run(true, true, false), (true, NET_ZERO_SETTLE));
     }
 }

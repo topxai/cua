@@ -441,7 +441,10 @@ impl Tool for TypeTextTool {
         )
         .await;
 
-        let changes = super::finish_window_observation(snapshot).await;
+        // Text read back from the field has been handled; the next action can
+        // follow it.
+        let taken = matches!(&result, Ok(Ok(TypeTextDelivery::Typed(outcome))) if outcome.verified);
+        let changes = super::finish_window_observation(snapshot.taken(taken)).await;
 
         // Unwrap the delivery envelope: a structured refusal means no
         // actuator ran and the caller gets the exact reason.
@@ -1211,6 +1214,33 @@ fn read_axvalue_bound(
     }
 }
 
+/// [`read_axvalue_bound`] for text just typed. Chromium goes on showing the
+/// old value for up to seconds unless it is asked to bring its tree up to date
+/// first; without that the wait below runs out on text that is already in.
+fn read_typed_value(
+    pid: i32,
+    element_ptr_and_idx: Option<(usize, Option<usize>)>,
+    window_id: Option<u32>,
+    is_terminal_target: bool,
+) -> Option<String> {
+    use crate::ax::enablement::flush_pending_web_updates_for_element as flush;
+    if !is_terminal_target && !cua_driver_core::input_pacing::fixed_waits() {
+        match (element_ptr_and_idx, window_id) {
+            (Some((ptr, _)), _) => {
+                unsafe { flush(pid, ptr as AXUIElementRef) };
+            }
+            (None, Some(wid)) => unsafe {
+                if let Some(el) = crate::ax::exact_target::focused_element_in_window(pid, wid) {
+                    flush(pid, el);
+                    CFRelease(el as _);
+                }
+            },
+            (None, None) => {}
+        }
+    }
+    read_axvalue_bound(pid, element_ptr_and_idx, window_id)
+}
+
 /// True when the addressed (or focused) AX element sits inside a web-content
 /// subtree — an `AXWebArea` ancestor. That covers every Chromium / WebKit /
 /// Electron rendered surface (Chrome, Safari, Slack, VS Code, X's compose box…),
@@ -1556,6 +1586,13 @@ fn cgevent_type_verified(
         // AppKit can install another first responder during the settle.
         confirm_key_focus()?;
     }
+    // A page that names no focused element through its app (WebKit in the
+    // background) is asked for its own focused field instead.
+    let page_window = exact_keys_window.or(window_id);
+    let page_field = page_window
+        .filter(|_| before.is_none() && element_ptr_and_idx.is_none() && !is_terminal_target)
+        .and_then(|wid| crate::ax::page_field::PageField::focused(pid, wid));
+    let page_before = page_field.as_ref().and_then(|field| field.value());
     let sent = send(text, delay_ms)?;
     if let Some(wid) = exact_keys_window.filter(|_| sent < text.chars().count()) {
         return Err(crate::input::skylight::sibling_focus_refusal(
@@ -1563,6 +1600,18 @@ fn cgevent_type_verified(
             wid,
             sent > 0,
         ));
+    }
+    if let Some(field) = page_field {
+        let started = std::time::Instant::now();
+        let seen = await_page_text(
+            page_before.as_deref(),
+            text,
+            || field.value(),
+            || started.elapsed(),
+            std::thread::sleep,
+        );
+        let verified = seen && !field.secure;
+        return Ok((verified, verified.then(|| text.chars().count())));
     }
     let batched = delay_ms == 0;
 
@@ -1577,8 +1626,23 @@ fn cgevent_type_verified(
         text,
         is_terminal_target,
         deadline,
-        || read_axvalue_bound(pid, element_ptr_and_idx, window_id),
+        || read_typed_value(pid, element_ptr_and_idx, window_id, is_terminal_target),
         || target_in_web_area(pid, element_ptr_and_idx, window_id),
+    );
+    let outcome = await_stale_web_read_back(
+        outcome,
+        text.chars().count(),
+        || target_in_web_area(pid, element_ptr_and_idx, window_id),
+        || {
+            await_typed_delivery(
+                before,
+                text,
+                is_terminal_target,
+                std::time::Instant::now() + DELIVERY_DRAIN_TIMEOUT,
+                || read_typed_value(pid, element_ptr_and_idx, window_id, is_terminal_target),
+                || true,
+            )
+        },
     );
     // A batched send that a native field only partly took (an app that reads
     // just the first character of a multi-character event) is finished one
@@ -1610,12 +1674,74 @@ fn cgevent_type_verified(
                 text,
                 is_terminal_target,
                 deadline,
-                || read_axvalue_bound(pid, element_ptr_and_idx, window_id),
+                || read_typed_value(pid, element_ptr_and_idx, window_id, is_terminal_target),
                 || false,
             ));
         }
     }
     Ok(reported(outcome, is_terminal_target))
+}
+
+/// Growth that stops for this long is over: the page took the text in its own
+/// form (a formatted number, a length limit) or handed it on.
+const PAGE_TEXT_STALL: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Wait until a page's own field shows the typed text, so that no key is still
+/// queued when the next click goes out. Returns whether the field shows it.
+fn await_page_text(
+    before: Option<&str>,
+    text: &str,
+    mut read: impl FnMut() -> Option<String>,
+    mut now: impl FnMut() -> std::time::Duration,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> bool {
+    let typed = text.chars().count();
+    let chars = |value: Option<&str>| value.map_or(0, |value| value.chars().count());
+    let first = before.map(str::to_owned);
+    let mut last = first.clone();
+    let mut moved_at = None;
+    loop {
+        let value = read();
+        if value != first {
+            // The field is gone: the text submitted the page or closed it.
+            if value.is_none() {
+                return false;
+            }
+            match typed_progress(before, value.as_deref(), text, None) {
+                TypedProgress::Complete => return true,
+                _ if chars(value.as_deref()) >= chars(before) + typed => return false,
+                _ => {}
+            }
+        }
+        let time = now();
+        if value != last {
+            moved_at = Some(time);
+            last = value;
+        }
+        let limit = moved_at.map_or(DELIVERY_DRAIN_TIMEOUT, |at| at + PAGE_TEXT_STALL);
+        if time >= limit {
+            return false;
+        }
+        sleep(DELIVERY_DRAIN_POLL_INTERVAL);
+    }
+}
+
+/// Web content can go on showing the first characters for seconds after the
+/// page took them all, right after Chromium starts building its tree. Reporting
+/// that as a partial delivery makes the caller type the rest twice, so a page
+/// that stopped partway is awaited once more.
+fn await_stale_web_read_back(
+    outcome: (bool, Option<usize>),
+    total: usize,
+    is_web: impl FnOnce() -> bool,
+    again: impl FnOnce() -> (bool, Option<usize>),
+) -> (bool, Option<usize>) {
+    let stopped_partway = matches!(outcome, (false, Some(done)) if done > 0 && done < total);
+    if stopped_partway && is_web() {
+        again()
+    } else {
+        outcome
+    }
 }
 
 fn reported(outcome: (bool, Option<usize>), is_terminal_target: bool) -> (bool, Option<usize>) {
@@ -4007,6 +4133,68 @@ mod tests {
             assert!(key_forwarder_delivery_error(Some(forwarder), true, Some(7)).is_none());
         }
         assert!(key_forwarder_delivery_error(None, false, None).is_none());
+    }
+
+    /// The wait on a page's own field ends with the text, with the field, or
+    /// when the text stopped coming; it never claims text it did not see.
+    #[test]
+    fn a_page_field_is_awaited_until_the_text_is_in() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let run = |before: Option<&str>, text: &str, values: &[Option<&str>]| {
+            let (clock, reads) = (Cell::new(Duration::ZERO), Cell::new(0));
+            let seen = super::await_page_text(
+                before,
+                text,
+                || {
+                    let index = reads.get().min(values.len() - 1);
+                    reads.set(reads.get() + 1);
+                    values[index].map(str::to_owned)
+                },
+                || clock.get(),
+                |pause| clock.set(clock.get() + pause),
+            );
+            (seen, clock.get().as_millis())
+        };
+        let some = Some("");
+        assert_eq!(
+            run(some, "hello", &[some, Some("he"), Some("hello")]),
+            (true, 10)
+        );
+        // It held the text already: only a new copy counts.
+        assert_eq!(
+            run(Some("a"), "a", &[Some("a"), Some("a"), Some("aa")]),
+            (true, 10)
+        );
+        // A password shows as many dots, which prove the count and not the text.
+        assert_eq!(run(some, "pass", &[Some("••"), Some("••••")]), (false, 5));
+        // Submitted and gone.
+        assert_eq!(run(some, "hi\n", &[Some("hi"), None]), (false, 5));
+        assert_eq!(run(some, "hello\n", &[Some("he"), None]), (false, 5));
+        // A length limit stops the growth; nothing at all takes the full wait.
+        assert_eq!(run(some, "hello", &[Some("he")]), (false, 300));
+        assert_eq!(run(some, "hello", &[some]), (false, 2000));
+    }
+
+    /// Only web content that stopped partway is read again.
+    #[test]
+    fn a_stale_web_read_back_gets_one_more_timeout() {
+        use super::await_stale_web_read_back as again;
+        let done = || (true, Some(12));
+        assert_eq!(again((false, Some(2)), 12, || true, done), done());
+        assert_eq!(
+            again((false, Some(2)), 12, || true, || (false, Some(2))),
+            (false, Some(2))
+        );
+        let never = || panic!("nothing to wait for");
+        for (outcome, web) in [
+            ((false, Some(2)), false),
+            ((false, Some(0)), true),
+            ((false, None), true),
+            ((true, Some(12)), true),
+        ] {
+            assert_eq!(again(outcome, 12, || web, never), outcome);
+        }
     }
 
     fn reads_until_settled(

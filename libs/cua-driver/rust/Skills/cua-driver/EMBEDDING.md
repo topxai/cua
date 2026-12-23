@@ -200,11 +200,12 @@ daemon child.
 
 ## Bounding the post-action window observation
 
-The driver listens for desktop events throughout its lifetime. An input
-result can describe a new window, menu, dialog or foreground change observed
-before the report closes. A later action from the same caller for the same
-process can mention a recent window event separately. That event cannot
-confirm either action. If the next step depends on a specific effect, read
+The driver listens for desktop events throughout its lifetime. On X11 an
+input result can describe a new window, menu, dialog or foreground change
+observed before the report closes. On macOS an input result does not wait
+for one by default. The same caller's next action or `get_window_state` for
+that process names the windows that appeared since, in its text and in
+`earlier_new_windows`. That report cannot confirm either action. If the next step depends on a specific effect, read
 it back with `getState()` or `waitFor()`.
 
 Set `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` at trusted launch to limit the
@@ -228,9 +229,20 @@ confirmation and menu protection.
 
 | Action | X11 foreground when the client does not acknowledge | macOS |
 | --- | --- | --- |
-| Direct call or final `run_steps` step | 100 ms | 95 ms |
-| Intermediate step or script action | 65 ms | 65 ms |
+| Direct call or final `run_steps` step | 100 ms | Immediate; 95 ms with `post_action_wait: "window"` |
+| Intermediate step or script action | 65 ms | Immediate; 65 ms with `post_action_wait: "window"` |
 | Active live observer | 65 ms | Immediate on tools supporting `post_action_wait`, otherwise up to 65 ms |
+
+On macOS a read by the same caller, or an action on the same process, that
+comes sooner than that after the input waits for the rest of the time, a read
+for 55 ms more: the read then shows what the app drew, and a key does not
+overtake the click before it. An action does not wait when the text or value before it was read
+back from its field. Later calls and actions on other processes do not wait.
+Keys that follow a click into a text field also wait, for up to 500 ms, until
+that field has the focus.
+
+A macOS action that already took 95 ms, such as a press whose button shows
+its highlight, reads the window list once and reports what it finds.
 
 - On X11 the driver first allows up to 60 ms for a supporting client to
   process a `_NET_WM_PING` behind the input. On acknowledgement it compares
@@ -248,17 +260,20 @@ confirmation and menu protection.
 
 Set `CUA_DRIVER_BATCH_PACING=full` to request the host window deadline on
 X11 even after acknowledgement, or the direct report budget on macOS for
-all steps. Borrowed focus still expires at its own deadline.
+all steps, direct calls included. Borrowed focus still expires at its own deadline.
 
-### Skipping the report wait per call (macOS)
+### Choosing the report wait per call (macOS)
 
 `click`, `double_click`, `right_click`, `drag`, `scroll`, `type_text`,
 `press_key`, `hotkey` and `set_value` accept `post_action_wait`.
-Omitting it or passing `"default"` keeps the behavior above. Passing
-`"none"` skips the synchronous report. The result identifies the skipped
-observation with `Window changes not observed: post_action_wait "none"
-returned without waiting.` The focus-steal lease can still protect the
-remaining interval without blocking admission of the next desktop action.
+Omitting it or passing `"default"` returns once the input is delivered and
+leaves new windows to the next call. The result says so with `New windows, if
+any, are reported on the next call for this app.` Passing `"window"` waits for
+the report and puts the window in this result's `new_windows`. Passing
+`"none"` also skips watching whether a web page or menu reacted; the result
+says `Window changes not observed: post_action_wait "none" returned without
+waiting.` In each case the focus-steal lease can still protect the remaining
+interval without blocking admission of the next desktop action.
 Linux and Windows reject this argument with `invalid_arguments`.
 
 ## Pacing synthesized keystrokes (macOS)

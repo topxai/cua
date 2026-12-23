@@ -321,6 +321,9 @@ fn ax_double_click(
              screen coordinates as window-local for element [{idx}]."
             )
         })?;
+    if !foreground {
+        super::click::activate_for_routed_click(pid, wid);
+    }
     crate::input::mouse::click_at_xy_with_window_local(
         pid,
         cx,
